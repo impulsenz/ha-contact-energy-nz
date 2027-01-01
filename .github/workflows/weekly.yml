@@ -1,0 +1,33 @@
+name: Newest Home Assistant
+
+# Every Friday morning in New Zealand, as a new version could break something without
+# any change here. Kept apart from validate.yml, as GitHub turns off a workflow that has
+# a schedule after 60 days without changes to the repository.
+on:
+  schedule:
+    - cron: "23 18 * * 4"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      # Naming a beta allows newer ones too, which come out a week before each release.
+      - run: >-
+          pip install uv && uv pip install --system
+          "homeassistant>=2027.1.0b0" "pytest-homeassistant>=2027.1.0b0"
+      - run: python -c "import homeassistant.const as c; print(c.__version__)"
+      - run: pytest -q --tb=short --durations=5
+  hassfest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: home-assistant/actions/hassfest@master
