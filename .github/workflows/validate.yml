@@ -27,12 +27,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.14"
-      - run: pip install uv && uv pip install --system pytest-homeassistant-custom-component pytest-split
-      # The test plugin patches this library, so it must be the version that
-      # Home Assistant pins rather than the newest or oldest one allowed.
-      - run: >-
-          uv pip install --system habluetooth -c
-          "$(python -c 'import homeassistant, os; print(os.path.dirname(homeassistant.__file__))')/package_constraints.txt"
+      # Each release of pytest-homeassistant installs the same Home Assistant release.
+      - run: pip install uv && uv pip install --system pytest-homeassistant pytest-split
       # Deals the tests out one by one, as the slow ones are next to each other.
       - run: >-
           pytest -q --tb=short --durations=5 --splits 10 --group ${{ matrix.part }}
