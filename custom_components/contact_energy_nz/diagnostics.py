@@ -15,8 +15,6 @@ async def async_get_config_entry_diagnostics(
 ) -> dict[str, Any]:
     """Return details that are safe to post publicly."""
     runtime = entry.runtime_data
-    for account_id in runtime.account.data.accounts:
-        await runtime.client.async_probe_bill(account_id)
     return {
         "note": "Field names and types only. No values from your account are included.",
         "accounts": len(runtime.account.data.accounts),

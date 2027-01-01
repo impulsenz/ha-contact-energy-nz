@@ -28,14 +28,17 @@ What appears depends on what Contact returns for your account.
 | --- | --- |
 | Hourly history (electricity) | Usage, cost, off-peak usage and cost, free usage |
 | Usage sensors | Latest day: usage, cost, off-peak and free. This month and last month: usage and cost |
-| Billing | Balance, amount due and due date, amount paid, discount, next bill date and amount |
-| Service | Plan name, contract status, meter reading dates, ICP number (off by default) |
+| Rates | Price per kWh and per day for each charge on your latest bill, including GST |
+| Billing | Balance, amount due and due date, last payment, latest bill and its period, next bill date and amount |
+| Service | Plan name, dates and early termination fee, last meter reading, meter reading dates, ICP number (off by default) |
 | Account settings | Payment method, billing frequency, direct debit, SmoothPay, prepay |
 
 ## Limits
 
 - **It isn't live.** Contact publishes usage a day or more late. The integration checks every 6 hours. For live power you need a hardware monitor.
 - **Gas has monthly figures only**, as sensors rather than Energy dashboard history.
+- **Rates come from your latest bill**, so they lag a price change until the next bill. They're left out if the bill's figures don't add up clearly.
+- Your name, address and any medical or vulnerability flags on the account are never shown as sensors.
 - Off-peak and free figures are Contact's own `offpeakValue` and `unchargedValue` fields, whose exact meaning may vary by plan.
 
 ## Your login
@@ -46,7 +49,7 @@ What appears depends on what Contact returns for your account.
 
 ## Help improve it
 
-Accounts and plans differ. To show what Contact returns for yours, open the integration's menu (⋮), choose **Download diagnostics** and attach the file to an [issue](https://github.com/impulsenz/ha-contact-energy-nz/issues). This integration's section has field names and types only, without your name, address, account numbers or usage. Home Assistant adds general details about your system, such as its version and installed custom integrations.
+Accounts and plans differ, and this has only been tried on a few. Gas, prepay and solar accounts especially need checking. To show what Contact returns for yours, open the integration's menu (⋮), choose **Download diagnostics** and attach the file to an [issue](https://github.com/impulsenz/ha-contact-energy-nz/issues). This integration's section has field names and types only, without your name, address, account numbers or usage. Home Assistant adds general details about your system, such as its version and installed custom integrations.
 
 To check without Home Assistant, run `python scripts/probe.py` from a copy of this repository.
 

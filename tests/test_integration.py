@@ -20,7 +20,7 @@ from custom_components.contact_energy_nz.diagnostics import (
     async_get_config_entry_diagnostics,
 )
 
-from .fake import EMAIL, PASSWORD, FakeContact
+from .fake import ACCOUNT, BILL, EMAIL, PASSWORD, FakeContact
 
 PACKAGE = "custom_components.contact_energy_nz"
 
@@ -187,3 +187,49 @@ async def test_values_show_before_the_import_finishes(hass, contact):
     assert seen["111_latest_day"] == contact.published_to.isoformat()
     assert float(seen["111_day_energy"]) in (23, 24, 25)
     assert float(seen["111_month_energy"]) == 50
+
+
+async def test_bill_plan_and_meter_details(hass, contact):
+    entry = await setup(hass)
+    assert float(state(hass, "111_rate_peak")) == pytest.approx(0.23)
+    assert float(state(hass, "111_rate_night")) == pytest.approx(0.115)
+    assert float(state(hass, "111_daily_charge_daily")) == pytest.approx(1.15)
+    assert float(state(hass, "500_bill_charges")) == 210.5
+    assert state(hass, "500_bill_period_end") == "2026-12-22"
+    assert float(state(hass, "500_last_payment_amount")) == 1120.5
+    assert state(hass, "111_plan_end") == "2027-06-30"
+    assert float(state(hass, "111_exit_fee")) == 150
+    assert float(state(hass, "444_monthly_price")) == 85
+    readings = [
+        s for s in hass.states.async_all() if "meter_reading_any" in s.entity_id
+    ]
+    assert [float(s.state) for s in readings] == [12345]
+
+    # A charge that first appears on a later bill gets its own sensor.
+    bill = {**BILL, "VariableCharges": [*BILL["VariableCharges"]]}
+    bill["VariableCharges"].append(
+        {**bill["VariableCharges"][1], "Description": "Levy"}
+    )
+    with patch("tests.fake.BILL", bill):
+        await entry.runtime_data.account.async_refresh()
+        await hass.async_block_till_done()
+    assert float(state(hass, "111_rate_levy")) == pytest.approx(0.115)
+
+
+@pytest.mark.parametrize("status", [200, 404, 502])
+async def test_unusual_or_failing_second_account(hass, contact, caplog, status):
+    summary = [*ACCOUNT["accountsSummary"], {"id": "600"}]
+    contact.account = {**ACCOUNT, "accountsSummary": summary}
+    contact.second_account_status = status
+    entry = await setup(hass)
+    assert entry.state is ConfigEntryState.LOADED
+    assert float(state(hass, "500_balance")) == 12.34
+    assert (state(hass, "777_month_energy") is not None) == (status == 200)
+    assert "Traceback" not in caplog.text
+
+
+async def test_hours_are_stored_without_monthly_figures(hass, contact):
+    contact.monthly_fails = True
+    await setup(hass)
+    assert await stored(hass, "consumption")
+    assert state(hass, "111_latest_day") == contact.published_to.isoformat()

@@ -28,6 +28,8 @@ APP_KEYS = (
 )
 
 REQUEST_TIMEOUT = 30
+# Most different answers remembered for each endpoint.
+MAX_SHAPES = 6
 # Sign in again once a token is this old, in seconds.
 TOKEN_MAX_AGE = 25 * 60
 # An error on a token younger than this is not blamed on the token.
@@ -62,9 +64,9 @@ class ContactEnergyClient:
         self._app_key = APP_KEYS[0]
         self._refused = False
         self._login_lock = asyncio.Lock()
-        # Field names and types of the last answer from each endpoint. Never
-        # holds values, so it is safe to put in diagnostics.
-        self.shapes: dict[str, Any] = {}
+        # The different answers seen from each endpoint, as field names and types.
+        # Never holds values, so it is safe to put in diagnostics.
+        self.shapes: dict[str, list[Any]] = {}
 
     async def async_login(self, stale_token: str | None = None) -> None:
         """Sign in, unless another task has already replaced stale_token."""
@@ -119,11 +121,11 @@ class ContactEnergyClient:
         except (TimeoutError, aiohttp.ClientError, ValueError) as err:
             raise CannotConnect(f"{name}: {type(err).__name__}") from None
         _LOGGER.debug("%s returned HTTP %s", name, status)
-        # An empty answer must not hide the fields seen in an earlier one.
-        if status != 200:
-            self.shapes.setdefault(name, f"HTTP {status}")
-        elif data or name not in self.shapes:
-            self.shapes[name] = describe(data)
+        # Accounts on one login can differ, so keep each kind of answer.
+        shape = describe(data) if status == 200 else f"HTTP {status}"
+        seen = self.shapes.setdefault(name, [])
+        if shape not in seen and len(seen) < MAX_SHAPES:
+            seen.append(shape)
         return status, data
 
     async def _async_call(
@@ -208,19 +210,21 @@ class ContactEnergyClient:
             raise CannotConnect("usage: unexpected response")
         return [row for row in data if isinstance(row, dict)]
 
-    async def async_probe_bill(self, account_id: str) -> None:
-        """Record the shape of the current bill. Its contents are discarded."""
+    async def async_get_bill(self, account_id: str) -> dict[str, Any] | None:
+        """Return the latest bill, or None if there isn't one.
+
+        It holds the customer's name and address, so callers must keep only the
+        figures they need.
+        """
         if self._business_partner is None:
-            return
-        try:
-            await self._async_call(
-                "GET",
-                "/interactive-bill",
-                "interactive_bill",
-                {"ba": account_id, "bp": self._business_partner},
-            )
-        except CannotConnect as err:
-            _LOGGER.debug("Bill unavailable: %s", err)
+            return None
+        data = await self._async_call(
+            "GET",
+            "/interactive-bill",
+            "interactive_bill",
+            {"ba": account_id, "bp": self._business_partner},
+        )
+        return data if isinstance(data, dict) else None
 
 
 _NUMERIC = re.compile(r"-?\d+(\.\d+)?")

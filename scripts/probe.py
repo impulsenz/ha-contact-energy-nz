@@ -43,7 +43,10 @@ async def main():
         for account_id in models.account_ids(first):
             detail = (await client.async_get_account(account_id)).get("accountDetail")
             await client.async_get_plans(account_id)
-            await client.async_probe_bill(account_id)
+            try:
+                await client.async_get_bill(account_id)
+            except api.ContactEnergyError as err:
+                print(f"Bill: {err}")
             for contract in models.parse_contracts(account_id, detail or {}):
                 print(f"\nContract type: {contract.kind}")
                 for interval, start, end in (

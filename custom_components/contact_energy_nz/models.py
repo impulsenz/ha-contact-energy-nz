@@ -23,6 +23,33 @@ class Contract:
 
 
 @dataclass
+class Plan:
+    """A plan's terms. Money in NZD; None if not given."""
+
+    name: str | None = None
+    service: str | None = None
+    start: date | None = None
+    end: date | None = None
+    exit_fee: float | None = None
+    monthly_price: float | None = None
+
+
+@dataclass
+class Bill:
+    """Figures from the latest bill. Prices in NZD including GST."""
+
+    charges: float | None = None
+    issued: date | None = None
+    period_start: date | None = None
+    period_end: date | None = None
+    # Price per unit, and per day, by contract id and then charge description
+    rates: dict[str, dict[str, float]] = field(default_factory=dict)
+    daily_charges: dict[str, dict[str, float]] = field(default_factory=dict)
+    # What each rate is per, by charge description
+    units: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
 class AccountData:
     """Everything known about a login apart from usage."""
 
@@ -30,7 +57,9 @@ class AccountData:
     accounts: dict[str, dict[str, Any]]
     # Keyed by contract id
     contracts: dict[str, Contract]
-    plans: dict[str, str]
+    plans: dict[str, Plan]
+    # Keyed by account id
+    bills: dict[str, Bill] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -80,6 +109,13 @@ def number(value: Any) -> float | None:
     return result if math.isfinite(result) else None
 
 
+def money(value: Any) -> float | None:
+    """Read an amount that may be written like $1,234.50."""
+    if isinstance(value, str):
+        value = value.replace("$", "").replace(",", "").strip()
+    return number(value)
+
+
 def text(value: Any) -> str | None:
     """Read non-empty text short enough to be a state."""
     if not isinstance(value, str) or not value.strip():
@@ -91,15 +127,17 @@ def day(value: Any) -> date | None:
     """Read a date in any of the formats Contact uses."""
     if not isinstance(value, str):
         return None
-    for date_format in ("%d %b %Y", "%Y-%m-%d", "%Y%m%d"):
+    for date_format in ("%d %b %Y", "%Y%m%d"):
         try:
             return datetime.strptime(value.strip(), date_format).date()
         except ValueError:
             continue
     try:
-        return datetime.fromisoformat(value.strip()).date()
+        result = date.fromisoformat(value.strip()[:10])
     except ValueError:
         return None
+    # Contact writes "no end date" as the year 9999.
+    return result if result.year < 9999 else None
 
 
 def identifier(value: Any) -> str | None:
@@ -111,9 +149,7 @@ def identifier(value: Any) -> str | None:
 
 def account_ids(response: dict[str, Any]) -> list[str]:
     """Return the ids of every account on the login, without duplicates."""
-    summary = response.get("accountsSummary")
-    items = summary if isinstance(summary, list) else []
-    ids = [identifier(lookup(item, "id")) for item in items]
+    ids = [identifier(item.get("id")) for item in items(response, "accountsSummary")]
     ids.append(identifier(lookup(response, "accountDetail", "id")))
     return list(dict.fromkeys(i for i in ids if i))
 
@@ -121,11 +157,8 @@ def account_ids(response: dict[str, Any]) -> list[str]:
 def parse_contracts(account_id: str, detail: dict[str, Any]) -> list[Contract]:
     """Return the contracts on an account."""
     contracts = []
-    items = detail.get("contracts")
-    for item in items if isinstance(items, list) else []:
-        contract_id = identifier(lookup(item, "id")) or identifier(
-            lookup(item, "contractId")
-        )
+    for item in items(detail, "contracts"):
+        contract_id = identifier(item.get("id")) or identifier(item.get("contractId"))
         if contract_id:
             contracts.append(
                 Contract(contract_id, account_id, _contract_kind(item), item)
@@ -146,18 +179,104 @@ def _contract_kind(item: dict[str, Any]) -> str:
     return OTHER
 
 
-def parse_plan_names(response: dict[str, Any]) -> dict[str, str]:
-    """Return plan names by contract id."""
-    names = {}
-    premises = response.get("premises")
-    for premise in premises if isinstance(premises, list) else []:
-        services = lookup(premise, "services")
-        for service in services if isinstance(services, list) else []:
+def items(data: Any, *path: str) -> list[dict[str, Any]]:
+    """Return the objects in a nested list; empty if it isn't there."""
+    found = lookup(data, *path)
+    return [i for i in found if isinstance(i, dict)] if isinstance(found, list) else []
+
+
+def merge_plans(plans: dict[str, Plan], response: dict[str, Any]) -> None:
+    """Add a plan response's details to plans, which is keyed by contract id."""
+    for premise in items(response, "premises"):
+        for service in items(premise, "services"):
             contract_id = identifier(lookup(service, "contract", "contractId"))
-            name = text(lookup(service, "planDetails", "externalPlanDescription"))
-            if contract_id and name:
-                names[contract_id] = name
-    return names
+            if contract_id is None:
+                continue
+            details = service.get("planDetails")
+            found = {
+                "name": text(lookup(details, "externalPlanDescription")),
+                "service": text(service.get("serviceDescription")),
+                "start": day(lookup(details, "benefitStartDate")),
+                "end": day(lookup(details, "benefitEndDate")),
+                "exit_fee": money(lookup(details, "earlyTerminationFeeAmount")),
+                "monthly_price": money(
+                    lookup(details, "price", "gstInclusiveMonthlyPrice")
+                ),
+            }
+            plan = plans.setdefault(contract_id, Plan())
+            for name, value in found.items():
+                if value is not None:
+                    setattr(plan, name, value)
+
+
+def latest_payment(detail: dict[str, Any]) -> tuple[date, float | None] | None:
+    """Return the date and amount of the newest payment."""
+    payments = [
+        (paid, money(item.get("amount")))
+        for item in items(detail, "payments")
+        if (paid := day(item.get("date")))
+    ]
+    return max(payments, key=lambda payment: payment[0]) if payments else None
+
+
+def parse_bill(response: dict[str, Any]) -> Bill:
+    """Read the figures from a bill, leaving out everything personal."""
+    return Bill(
+        charges=money(response.get("TotalCurrentCharges")),
+        issued=day(response.get("PrintDate")),
+        period_start=day(response.get("StartBillingPeriod")),
+        period_end=day(response.get("EndBillingPeriod")),
+        rates=_unit_prices(items(response, "VariableCharges"), "Consumption"),
+        daily_charges=_unit_prices(items(response, "FixedCharges"), "Days"),
+        units={
+            description: "kWh" if unit.lower() == "kwh" else unit
+            for charge in items(response, "VariableCharges")
+            if (description := text(charge.get("Description")))
+            and (unit := text(charge.get("UnitOfMeasure")))
+        },
+    )
+
+
+GST = 1.15
+# What a listed price can be multiplied by to give dollars excluding GST: it may
+# be in dollars or cents, with or without GST.
+_PRICE_SCALES = (1, 0.01, 1 / GST, 0.01 / GST)
+
+
+def _unit_prices(
+    charges: list[dict[str, Any]], quantity: str
+) -> dict[str, dict[str, float]]:
+    """Return prices including GST by contract id and description.
+
+    The bill doesn't say plainly how its prices are expressed, so that is worked
+    out from the charges, whose amounts are dollars excluding GST. If it can't
+    be, the prices are left out rather than guessed.
+    """
+    scales: dict[str, set[float | None]] = {}
+    for charge in charges:
+        price = number(charge.get("Price"))
+        amount = number(charge.get("AmountExclGST"))
+        used = number(charge.get(quantity))
+        # Small amounts are rounded too coarsely to tell the options apart.
+        if not price or not used or amount is None or abs(amount) < 0.5:
+            continue
+        ratio = amount / used / price
+        match = next((s for s in _PRICE_SCALES if abs(ratio / s - 1) < 0.03), None)
+        scales.setdefault(str(charge.get("CurrencyType")), set()).add(match)
+
+    prices: dict[str, dict[str, float]] = {}
+    for charge in charges:
+        price = number(charge.get("Price"))
+        contract_id = identifier(charge.get("Contract"))
+        description = text(charge.get("Description"))
+        found = scales.get(str(charge.get("CurrencyType")), set())
+        scale = next(iter(found)) if len(found) == 1 else None
+        if price is None or scale is None or not contract_id or not description:
+            continue
+        prices.setdefault(contract_id.lstrip("0"), {})[description] = round(
+            price * scale * GST, 5
+        )
+    return prices
 
 
 def parse_usage(row: dict[str, Any]) -> tuple[datetime, Usage] | None:

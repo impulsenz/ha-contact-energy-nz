@@ -13,9 +13,11 @@ from homeassistant.components.sensor import (
     SensorEntityDescription,
 )
 from homeassistant.const import EntityCategory, UnitOfEnergy
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
+from homeassistant.util import slugify
 
 from .const import NZ_TIME_ZONE
 from .coordinator import AccountCoordinator, ContactEnergyConfigEntry, UsageCoordinator
@@ -23,11 +25,17 @@ from .entity import ContactEnergyEntity, account_device, contract_device
 from .models import (
     ELECTRICITY,
     OTHER,
+    AccountData,
+    Bill,
     Contract,
+    Plan,
     Usage,
     UsageData,
     day,
     has_path,
+    identifier,
+    items,
+    latest_payment,
     lookup,
     number,
     text,
@@ -95,9 +103,11 @@ ACCOUNT_SENSORS = (
     _date("payment_due_date", "invoice", "paymentDueDate"),
     _money("next_bill_amount", "nextBill", "amount"),
     _date("next_bill_date", "nextBill", "date"),
+    _money("refund_in_progress", "accountBalance", "refundInProgress"),
     _setting("payment_method", "paymentMethod"),
     _setting("billing_frequency", "billingFrequency"),
     _setting("correspondence", "correspondencePreference"),
+    _setting("account_type", "accountType"),
 )
 
 
@@ -107,10 +117,17 @@ def _agreed(values: list[Any]) -> Any:
 
 
 def _devices(contract: dict[str, Any]) -> list[dict[str, Any]]:
-    devices = contract.get("devices")
-    if not isinstance(devices, list):
-        return []
-    return [d for d in devices if isinstance(d, dict)]
+    return items(contract, "devices")
+
+
+def _registers(contract: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Return the billed meter registers by id."""
+    return {
+        f"{identifier(device.get('id'))}_{register_id}": register
+        for device in _devices(contract)
+        for register in items(device, "registers")
+        if (register_id := identifier(register.get("id")))
+    }
 
 
 def _next_reading(contract: dict[str, Any]) -> date | None:
@@ -120,10 +137,8 @@ def _next_reading(contract: dict[str, Any]) -> date | None:
 def _previous_reading(contract: dict[str, Any]) -> date | None:
     return _agreed(
         [
-            day(lookup(register, "previousMeterReadingDate"))
-            for device in _devices(contract)
-            if isinstance(device.get("registers"), list)
-            for register in device["registers"]
+            day(register.get("previousMeterReadingDate"))
+            for register in _registers(contract).values()
         ]
     )
 
@@ -148,6 +163,12 @@ CONTRACT_SENSORS = (
         value=lambda c: text(c.get("status")),
     ),
     ContractSensorDescription(
+        key="meter_type",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        exists=lambda c: has_path(c, "meterType"),
+        value=lambda c: text(c.get("meterType")),
+    ),
+    ContractSensorDescription(
         key="icp",
         entity_category=EntityCategory.DIAGNOSTIC,
         # Identifies the property, so it is off unless the user wants it.
@@ -156,6 +177,130 @@ CONTRACT_SENSORS = (
         value=lambda c: text(c.get("icp")),
     ),
 )
+
+
+@dataclass(frozen=True, kw_only=True)
+class DetailSensorDescription(SensorEntityDescription):
+    """A value for one account or contract, found by its id."""
+
+    value: Callable[[AccountData, str], Value]
+    # Set when Contact names the item, such as a charge on the bill
+    label: str | None = None
+    label_key: str | None = None
+
+
+def _detail(
+    key: str, value: Callable[[AccountData, str], Value], money: bool = False
+) -> DetailSensorDescription:
+    if money:
+        return DetailSensorDescription(
+            key=key,
+            value=value,
+            device_class=SensorDeviceClass.MONETARY,
+            native_unit_of_measurement="NZD",
+            suggested_display_precision=2,
+        )
+    return DetailSensorDescription(
+        key=key, value=value, device_class=SensorDeviceClass.DATE
+    )
+
+
+def _from_bill(attribute: str) -> Callable[[AccountData, str], Value]:
+    return lambda data, account_id: getattr(
+        data.bills.get(account_id, Bill()), attribute
+    )
+
+
+def _from_plan(attribute: str) -> Callable[[AccountData, str], Value]:
+    return lambda data, contract_id: getattr(
+        data.plans.get(contract_id, Plan()), attribute
+    )
+
+
+def _payment(index: int) -> Callable[[AccountData, str], Value]:
+    def value(data: AccountData, account_id: str) -> Value:
+        payment = latest_payment(data.accounts.get(account_id, {}))
+        return payment[index] if payment else None
+
+    return value
+
+
+ACCOUNT_DETAILS = (
+    _detail("last_payment_date", _payment(0)),
+    _detail("last_payment_amount", _payment(1), money=True),
+    _detail("bill_charges", _from_bill("charges"), money=True),
+    _detail("bill_date", _from_bill("issued")),
+    _detail("bill_period_start", _from_bill("period_start")),
+    _detail("bill_period_end", _from_bill("period_end")),
+)
+PLAN_DETAILS = (
+    _detail("plan_start", _from_plan("start")),
+    _detail("plan_end", _from_plan("end")),
+    _detail("exit_fee", _from_plan("exit_fee"), money=True),
+    _detail("monthly_price", _from_plan("monthly_price"), money=True),
+)
+
+
+def _charge(
+    contract: Contract, charge: str, attribute: str, label_key: str, unit: str
+) -> DetailSensorDescription:
+    """Describe the price of one charge named on the bill."""
+
+    def value(data: AccountData, contract_id: str) -> Value:
+        bill = data.bills.get(contract.account_id, Bill())
+        prices = getattr(bill, attribute).get(contract_id.lstrip("0"), {})
+        return prices.get(charge)
+
+    return DetailSensorDescription(
+        key=f"{label_key}_{slugify(charge)}",
+        label=charge,
+        label_key=label_key,
+        value=value,
+        native_unit_of_measurement=unit,
+        suggested_display_precision=4,
+    )
+
+
+def _register(register_id: str, register: dict[str, Any]) -> DetailSensorDescription:
+    """Describe the last reading of one meter register."""
+
+    def value(data: AccountData, contract_id: str) -> Value:
+        contract = data.contracts.get(contract_id)
+        registers = _registers(contract.details) if contract else {}
+        return number(lookup(registers.get(register_id), "previousMeterReading"))
+
+    return DetailSensorDescription(
+        key=f"meter_reading_{register_id}",
+        label=text(register.get("registerType")) or register_id,
+        label_key="meter_reading",
+        value=value,
+        native_unit_of_measurement=text(register.get("readingUnit")),
+    )
+
+
+def _named_details(
+    data: AccountData, contract: Contract
+) -> list[DetailSensorDescription]:
+    """Describe the charges and meter registers that Contact lists now."""
+    bill = data.bills.get(contract.account_id, Bill())
+    contract_id = contract.contract_id.lstrip("0")
+    return [
+        *(
+            _charge(
+                contract,
+                charge,
+                "rates",
+                "rate",
+                f"NZD/{bill.units.get(charge, 'kWh')}",
+            )
+            for charge in bill.rates.get(contract_id, {})
+        ),
+        *(
+            _charge(contract, charge, "daily_charges", "daily_charge", "NZD/d")
+            for charge in bill.daily_charges.get(contract_id, {})
+        ),
+        *(_register(i, r) for i, r in _registers(contract.details).items()),
+    ]
 
 
 def _month(data: UsageData, months_ago: int) -> Usage | None:
@@ -223,7 +368,23 @@ async def async_setup_entry(
         for description in ACCOUNT_SENSORS
         if has_path(detail, *description.path)
     ]
+    entities.extend(
+        DetailSensor(account, account_id, account_device(account_id), description)
+        for account_id in account.data.accounts
+        for description in ACCOUNT_DETAILS
+        if description.value(account.data, account_id) is not None
+    )
     for contract in account.data.contracts.values():
+        entities.extend(
+            DetailSensor(
+                account,
+                contract.contract_id,
+                contract_device(account, contract),
+                description,
+            )
+            for description in PLAN_DETAILS
+            if description.value(account.data, contract.contract_id) is not None
+        )
         entities.append(PlanSensor(account, contract))
         entities.extend(
             ContractSensor(account, contract, description)
@@ -237,6 +398,34 @@ async def async_setup_entry(
                 if contract.kind == ELECTRICITY or not description.electricity_only
             )
     async_add_entities(entities)
+
+    known: set[tuple[str, str]] = set()
+
+    @callback
+    def add_named_details() -> None:
+        """Add charges and registers, including any that appear on later bills."""
+        new = []
+        for contract in account.data.contracts.values():
+            if contract.account_id not in account.device_ids:
+                # A new account needs a reload, which registers its device.
+                continue
+            for description in _named_details(account.data, contract):
+                if (found := (contract.contract_id, description.key)) in known:
+                    continue
+                known.add(found)
+                new.append(
+                    DetailSensor(
+                        account,
+                        contract.contract_id,
+                        contract_device(account, contract),
+                        description,
+                    )
+                )
+        if new:
+            async_add_entities(new)
+
+    add_named_details()
+    entry.async_on_unload(account.async_add_listener(add_named_details))
 
 
 class AccountSensor(ContactEnergyEntity[AccountCoordinator], SensorEntity):
@@ -296,6 +485,32 @@ class ContractSensor(ContactEnergyEntity[AccountCoordinator], SensorEntity):
         return self.entity_description.value(contract.details) if contract else None
 
 
+class DetailSensor(ContactEnergyEntity[AccountCoordinator], SensorEntity):
+    """A figure from the bill, plan, payments or meter."""
+
+    entity_description: DetailSensorDescription
+
+    def __init__(
+        self,
+        coordinator: AccountCoordinator,
+        owner: str,
+        device: DeviceInfo,
+        description: DetailSensorDescription,
+    ) -> None:
+        """Initialise."""
+        super().__init__(coordinator, owner, description.key, device)
+        self.entity_description = description
+        self._owner = owner
+        if description.label is not None:
+            self._attr_translation_key = description.label_key
+            self._attr_translation_placeholders = {"name": description.label}
+
+    @property
+    def native_value(self) -> Value:
+        """Return the value."""
+        return self.entity_description.value(self.coordinator.data, self._owner)
+
+
 class PlanSensor(ContactEnergyEntity[AccountCoordinator], SensorEntity):
     """The name of the plan."""
 
@@ -314,7 +529,7 @@ class PlanSensor(ContactEnergyEntity[AccountCoordinator], SensorEntity):
         """Return the plan's name, from whichever response has it."""
         data = self.coordinator.data
         contract = data.contracts.get(self._contract_id)
-        return data.plans.get(self._contract_id) or text(
+        return data.plans.get(self._contract_id, Plan()).name or text(
             lookup(contract.details if contract else None, "product", "name")
         )
 

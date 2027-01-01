@@ -9,7 +9,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, MANUFACTURER
 from .coordinator import AccountCoordinator, ContactEnergyConfigEntry, UsageCoordinator
-from .models import Contract, text
+from .models import OTHER, Contract, text
 
 
 @callback
@@ -42,7 +42,10 @@ def contract_device(coordinator: AccountCoordinator, contract: Contract) -> Devi
         c for c in coordinator.data.contracts.values() if c.kind == contract.kind
     ]
     suffix = f" {contract.contract_id[-4:]}" if len(same_kind) > 1 else ""
-    kind = "service" if contract.kind == "other" else contract.kind
+    plan = coordinator.data.plans.get(contract.contract_id)
+    kind = contract.kind
+    if kind == OTHER:
+        kind = (plan.service if plan else None) or "service"
     return DeviceInfo(
         identifiers={(DOMAIN, f"contract_{contract.contract_id}")},
         entry_type=DeviceEntryType.SERVICE,

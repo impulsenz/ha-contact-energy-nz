@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 import logging
+from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -33,10 +34,11 @@ from .models import (
     Usage,
     UsageData,
     account_ids,
+    merge_plans,
+    parse_bill,
     parse_contracts,
     parse_hours,
     parse_months,
-    parse_plan_names,
     total,
 )
 
@@ -80,18 +82,27 @@ class AccountCoordinator(DataUpdateCoordinator[AccountData]):
         try:
             first = await self.client.async_get_account()
             data = AccountData(accounts={}, contracts={}, plans={})
+            services: dict[str, str] = {}
             for account_id in account_ids(first):
                 detail = first.get("accountDetail")
                 if not isinstance(detail, dict) or str(detail.get("id")) != account_id:
-                    response = await self.client.async_get_account(account_id)
-                    detail = response.get("accountDetail")
+                    detail = await self._async_other_account(account_id)
                 if not isinstance(detail, dict):
                     continue
                 data.accounts[account_id] = detail
                 for contract in parse_contracts(account_id, detail):
                     data.contracts[contract.contract_id] = contract
                 for plans in await self.client.async_get_plans(account_id):
-                    data.plans.update(parse_plan_names(plans))
+                    merge_plans(data.plans, plans)
+                    for contract_id in data.plans:
+                        services.setdefault(contract_id, account_id)
+                await self._async_bill(account_id, data)
+            # Services such as broadband are only listed with the plans.
+            for contract_id, account_id in services.items():
+                if contract_id not in data.contracts:
+                    data.contracts[contract_id] = Contract(
+                        contract_id, account_id, OTHER, {}
+                    )
         except InvalidAuth as err:
             raise ConfigEntryAuthFailed(str(err)) from err
         except CannotConnect as err:
@@ -99,6 +110,27 @@ class AccountCoordinator(DataUpdateCoordinator[AccountData]):
         if not data.accounts:
             raise UpdateFailed("Contact Energy returned no account details")
         return data
+
+    async def _async_other_account(self, account_id: str) -> Any:
+        """Read a further account; one that fails mustn't stop the rest."""
+        try:
+            response = await self.client.async_get_account(account_id)
+        except CannotConnect as err:
+            _LOGGER.debug("One account is unavailable: %s", err)
+            return self.data.accounts.get(account_id) if self.data else None
+        return response.get("accountDetail")
+
+    async def _async_bill(self, account_id: str, data: AccountData) -> None:
+        """Read the latest bill, keeping the previous one if that fails."""
+        try:
+            response = await self.client.async_get_bill(account_id)
+        except CannotConnect as err:
+            _LOGGER.debug("Bill unavailable: %s", err)
+            if self.data and account_id in self.data.bills:
+                data.bills[account_id] = self.data.bills[account_id]
+            return
+        if response:
+            data.bills[account_id] = parse_bill(response)
 
 
 class UsageCoordinator(DataUpdateCoordinator[dict[str, UsageData]]):
@@ -132,7 +164,12 @@ class UsageCoordinator(DataUpdateCoordinator[dict[str, UsageData]]):
             new = UsageData(old.latest_day, old.day, old.months)
             result[contract.contract_id] = new
             try:
-                new.months = await self._async_months(contract) or old.months
+                try:
+                    new.months = await self._async_months(contract) or old.months
+                except CannotConnect:
+                    # Gas has nothing else, but electricity still has its hours.
+                    if contract.kind != ELECTRICITY:
+                        raise
                 self._publish(contract, new)
                 # Contact only has monthly figures for gas.
                 if contract.kind == ELECTRICITY:

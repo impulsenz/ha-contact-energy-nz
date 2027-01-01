@@ -18,6 +18,7 @@ FLAGS: dict[str, tuple[str, ...]] = {
     "smooth_pay": ("isSmoothPay",),
     "prepay": ("isPrepay",),
     "control_pay": ("isControlpay",),
+    "month_off_eligible": ("isEligibleMonthOff",),
     "refund_eligible": ("accountBalance", "refundEligible"),
 }
 

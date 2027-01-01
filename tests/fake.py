@@ -36,6 +36,9 @@ class FakeContact:
         self.failing_days = set()
         self.calls = []
         self.on_usage = None
+        self.account = ACCOUNT
+        self.second_account_status = 200
+        self.monthly_fails = False
 
     def request(self, method, url, *, headers, params=None, json=None, **kwargs):
         path = url.split(".net", 1)[1]
@@ -51,15 +54,15 @@ class FakeContact:
         if headers["session"] != self.valid_token:
             return FakeResponse(self.expired_status, {})
         if path == "/accounts/v2":
-            return FakeResponse(200, ACCOUNT)
+            if params.get("ba") == "600":
+                return FakeResponse(self.second_account_status, SECOND_ACCOUNT)
+            return FakeResponse(200, self.account)
         if path == "/usage/v2/plan-details":
             return FakeResponse(200, PLAN)
         if path.startswith("/usage/v2/"):
             return self._usage(path.rsplit("/", 1)[1], params)
         if path == "/interactive-bill":
-            return FakeResponse(
-                200, {"CustomerName": "Secret Person", "TotalAmount": 1}
-            )
+            return FakeResponse(200, BILL)
         return FakeResponse(403, {})
 
     def _usage(self, contract, params):
@@ -67,6 +70,8 @@ class FakeContact:
         if self.on_usage:
             self.on_usage(contract, params["interval"], start)
         if params["interval"] == "monthly":
+            if self.monthly_fails:
+                return FakeResponse(502, {})
             return FakeResponse(
                 200,
                 [
@@ -110,6 +115,10 @@ ACCOUNT = {
         "id": "500",
         "nickname": "Example Street",
         "paymentMethod": "Direct Debit",
+        "payments": [
+            {"amount": "$90.00", "date": "01 Nov 2026"},
+            {"amount": "$1,120.50", "date": "01 Dec 2026"},
+        ],
         "isDirectDebit": True,
         "accountBalance": {"currentBalance": "12.34"},
         "invoice": {"amountDue": 356.06, "paymentDueDate": "04 Dec 2026"},
@@ -123,7 +132,15 @@ ACCOUNT = {
                 "devices": [
                     {
                         "nextMeterReadDate": "02 Feb 2027",
-                        "registers": [{"previousMeterReadingDate": "02 Jan 2027"}],
+                        "registers": [
+                            {
+                                "id": "1",
+                                "registerType": "Anytime",
+                                "readingUnit": "kWh",
+                                "previousMeterReading": "12345",
+                                "previousMeterReadingDate": "02 Jan 2027",
+                            }
+                        ],
                     }
                 ],
             },
@@ -138,9 +155,56 @@ PLAN = {
             "services": [
                 {
                     "contract": {"contractId": "111"},
-                    "planDetails": {"externalPlanDescription": "Example Plan"},
-                }
+                    "planDetails": {
+                        "externalPlanDescription": "Example Plan",
+                        "benefitEndDate": "2027-06-30",
+                        "earlyTerminationFeeAmount": "$150.00",
+                    },
+                },
+                {
+                    "serviceDescription": "Broadband",
+                    "contract": {"contractId": "444"},
+                    "planDetails": {"price": {"gstInclusiveMonthlyPrice": "$85.00"}},
+                },
             ]
         }
     ]
+}
+
+
+def _charge(description, price, **extra):
+    return {
+        "Contract": "0111",
+        "Description": description,
+        "Price": price,
+        "CurrencyType": "cents",
+        **extra,
+    }
+
+
+# The kind of gaps and surprises other customers' accounts might have
+SECOND_ACCOUNT = {
+    "accountDetail": {
+        "id": "600",
+        "accountBalance": None,
+        "invoice": [],
+        "payments": "none",
+        "contracts": [
+            None,
+            {"id": "666", "contractType": "new kind", "devices": "none"},
+            {"id": "777", "type": "Gas", "devices": [{"registers": [None, {}]}]},
+        ],
+    }
+}
+BILL = {
+    "CustomerName": "Secret Person",
+    "TotalCurrentCharges": "210.50",
+    "PrintDate": "2026-12-23T00:00:00",
+    "StartBillingPeriod": "2026-11-23",
+    "EndBillingPeriod": "2026-12-22",
+    "VariableCharges": [
+        _charge("Peak", "20.000", Consumption="500", AmountExclGST="100.00"),
+        _charge("Night", "10.000"),
+    ],
+    "FixedCharges": [_charge("Daily", "100.0", Days="30", AmountExclGST="30.00")],
 }
