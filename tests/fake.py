@@ -40,7 +40,7 @@ class FakeContact:
         self.second_account_status = 200
         self.monthly_fails = False
         self.broadband_status = 200
-        self.history_from = self.published_to - timedelta(days=200)
+        self.history_from = self.published_to - timedelta(days=95)
         # Whether a date range is answered in full or with only its first day
         self.ranges_work = True
         self.failing_before = None

@@ -264,6 +264,7 @@ def assert_continuous(rows, first_day, last_day):
 @pytest.mark.parametrize("ranges_work", [True, False])
 async def test_older_history_is_added_once(hass, contact, ranges_work):
     contact.ranges_work = ranges_work
+    contact.history_from = contact.published_to - timedelta(days=200)
     entry = await setup(hass)
     rows = await stored(hass, "consumption")
     assert_continuous(rows, contact.history_from, contact.published_to)
@@ -280,6 +281,7 @@ async def test_older_history_is_added_once(hass, contact, ranges_work):
 
 async def test_older_history_carries_on_after_a_failure(hass, contact):
     contact.failing_before = contact.published_to - timedelta(days=130)
+    contact.history_from = contact.published_to - timedelta(days=200)
     entry = await setup(hass)
     assert "history_done" not in entry.data
     partial = await stored(hass, "consumption")
