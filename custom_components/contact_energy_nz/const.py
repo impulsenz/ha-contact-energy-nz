@@ -35,3 +35,5 @@ REQUEST_SPACING = 0.2
 CONF_HISTORY_DONE = "history_done"
 # Config entry key listing the accounts this login shows.
 CONF_ACCOUNTS = "accounts"
+# Option for adding GST to usage costs.
+CONF_INCLUDE_GST = "include_gst"

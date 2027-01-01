@@ -28,6 +28,19 @@
       "reauth_successful": "You're signed in again."
     }
   },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Contact Energy settings",
+        "data": {
+          "include_gst": "Include GST in usage costs"
+        },
+        "data_description": {
+          "include_gst": "Contact Energy's own usage graphs leave GST out. This adds it to the usage cost sensors and to the costs on the Energy dashboard, including past ones. You can change it back at any time. Bill totals and rates stay the same."
+        }
+      }
+    }
+  },
   "entity": {
     "binary_sensor": {
       "direct_debit": {
@@ -110,11 +123,17 @@
       "day_cost": {
         "name": "Latest day cost (excl. GST)"
       },
+      "day_cost_incl_gst": {
+        "name": "Latest day cost (incl. GST)"
+      },
       "day_offpeak_energy": {
         "name": "Latest day off-peak usage"
       },
       "day_offpeak_cost": {
         "name": "Latest day off-peak cost (excl. GST)"
+      },
+      "day_offpeak_cost_incl_gst": {
+        "name": "Latest day off-peak cost (incl. GST)"
       },
       "day_free_energy": {
         "name": "Latest day free usage"
@@ -125,11 +144,17 @@
       "month_cost": {
         "name": "This month cost (excl. GST)"
       },
+      "month_cost_incl_gst": {
+        "name": "This month cost (incl. GST)"
+      },
       "last_month_energy": {
         "name": "Last month usage"
       },
       "last_month_cost": {
         "name": "Last month cost (excl. GST)"
+      },
+      "last_month_cost_incl_gst": {
+        "name": "Last month cost (incl. GST)"
       },
       "refund_in_progress": {
         "name": "Refund in progress"

@@ -44,7 +44,10 @@ async def async_setup_entry(
         """Prepare for new accounts and services before their sensors are added."""
         register_account_devices(hass, entry, account)
         if usage.has_new_contract():
-            entry.async_create_task(hass, usage.async_request_refresh())
+            # In the background, so that changing a setting doesn't wait for it.
+            entry.async_create_background_task(
+                hass, usage.async_request_refresh(), f"{entry.domain} new service"
+            )
 
     entry.async_on_unload(account.async_add_listener(handle_account_update))
     # Updates stop when nothing listens, but history should carry on even if every

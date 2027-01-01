@@ -11,7 +11,7 @@ import logging
 from typing import Any, NamedTuple
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
@@ -21,6 +21,7 @@ from .const import (
     BROADBAND_RECENT_DAYS,
     CONF_ACCOUNTS,
     CONF_HISTORY_DONE,
+    CONF_INCLUDE_GST,
     DOMAIN,
     HISTORY_DAYS,
     MAX_FAILED_DAYS,
@@ -343,6 +344,8 @@ class UsageCoordinator(_Coordinator[dict[str, UsageData]]):
         """Initialise."""
         super().__init__(hass, entry, client, "usage")
         self.account = account
+        # Changing this sets the login up again, so it stays the same from here on.
+        self.include_gst: bool = entry.options.get(CONF_INCLUDE_GST, False)
         # By contract id
         self._history: dict[str, _History] = {}
 
@@ -359,6 +362,13 @@ class UsageCoordinator(_Coordinator[dict[str, UsageData]]):
         previous = self.data or {}
         result: dict[str, UsageData] = {}
         contracts = self._contracts()
+        # If the GST setting has changed, show that straight away, whatever Contact
+        # answers. While Home Assistant starts, this would hold up the sensors.
+        if self.hass.state is CoreState.running:
+            await async_flush(self.hass)
+            for contract in contracts:
+                await self._async_store(contract, {})
+                await self._async_store(contract, {}, monthly=True)
         errors: list[CannotConnect] = []
         for contract in contracts:
             old = previous.get(contract.contract_id, UsageData())
@@ -418,7 +428,7 @@ class UsageCoordinator(_Coordinator[dict[str, UsageData]]):
             (today - timedelta(days=HISTORY_DAYS)).replace(day=1),
             today,
         )
-        return parse_months(rows)
+        return parse_months(rows, self.include_gst)
 
     async def _async_save_months(
         self, contract: Contract, months: dict[date, Usage]
@@ -432,13 +442,7 @@ class UsageCoordinator(_Coordinator[dict[str, UsageData]]):
                 datetime.combine(month, time(), NZ_TIME_ZONE).astimezone(UTC): usage
                 for month, usage in months.items()
             }
-            await async_store(
-                self.hass,
-                f"{contract.contract_id}_monthly",
-                f"Contact Energy {contract.contract_id} monthly",
-                min(hours),
-                hours,
-            )
+            await self._async_store(contract, hours, monthly=True)
 
     async def _async_history(self, contract: Contract) -> _History:
         """Look up what is stored now."""
@@ -507,7 +511,8 @@ class UsageCoordinator(_Coordinator[dict[str, UsageData]]):
         today = dt_util.now(NZ_TIME_ZONE).date()
         recent = today - timedelta(days=RECENT_DAYS)
         first = today - timedelta(days=HISTORY_DAYS)
-        if contract.contract_id in self.config_entry.data.get(CONF_HISTORY_DONE, []):
+        done = contract.contract_id in self.config_entry.data.get(CONF_HISTORY_DONE, [])
+        if done:
             first = min(history.complete, default=recent)
         missing = [
             day
@@ -544,7 +549,9 @@ class UsageCoordinator(_Coordinator[dict[str, UsageData]]):
 
         if history.answered.issuperset(missing):
             history.stalled = 0
-            if history.newest is not None or data.latest_day is not None:
+            if not done and (history.newest is not None or data.latest_day is not None):
+                # This outlasts a crash, so wait until the days it covers are saved.
+                await async_flush(self.hass)
                 self._set_done(contract.contract_id, True)
         elif len(history.answered) > answered_before:
             history.stalled = 0
@@ -620,7 +627,7 @@ class UsageCoordinator(_Coordinator[dict[str, UsageData]]):
         # Ignore anything outside the days that were asked for.
         return {
             start: usage
-            for start, usage in parse_hours(rows).items()
+            for start, usage in parse_hours(rows, self.include_gst).items()
             if first_day <= start.astimezone(NZ_TIME_ZONE).date() <= last_day
         }
 
@@ -642,13 +649,17 @@ class UsageCoordinator(_Coordinator[dict[str, UsageData]]):
             self._publish(contract, data)
         # Totals carry on from what is stored, so earlier writes must be finished.
         await async_flush(self.hass)
-        await async_store(
-            self.hass,
-            contract.contract_id,
-            f"Contact Energy {contract.contract_id}",
-            min(hours),
-            hours,
-        )
+        await self._async_store(contract, hours)
+
+    async def _async_store(
+        self, contract: Contract, hours: dict[datetime, Usage], monthly: bool = False
+    ) -> None:
+        """Store some hours, and convert what is there if the GST setting changed."""
+        contract_id = contract.contract_id
+        name = f"Contact Energy {contract_id}"
+        if monthly:
+            contract_id, name = f"{contract_id}_monthly", f"{name} monthly"
+        await async_store(self.hass, contract_id, name, hours, self.include_gst)
 
 
 def _days_between(first: date, end: date) -> list[date]:

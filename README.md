@@ -22,7 +22,13 @@ Recent usage appears within a minute or so. Older hourly history is then importe
 
 ## Energy dashboard
 
-Go to **Settings → Dashboards → Energy → Add consumption**. Pick the statistic named **Contact Energy _number_ consumption**. To include costs, choose **Use an entity tracking the total costs** and pick the matching **cost excl. GST** statistic.
+Go to **Settings → Dashboards → Energy → Add consumption**. Pick the statistic named **Contact Energy _number_ consumption**. To include costs, choose **Use an entity tracking the total costs** and pick the matching **cost** statistic.
+
+### Including GST
+
+Costs leave GST out at first, as Contact's own usage graphs do. To add it, go to **Settings → Devices & services → Contact Energy NZ**, select **Configure** (the cog) beside your login and turn on **Include GST in usage costs**.
+
+Costs already in your history are converted too, and you can change it back at any time. The names of the cost statistics and sensors say whether GST is included. Entity IDs stay the same so that your dashboards keep working, which means they can still end in `excl_gst`.
 
 ## Graphs of past usage
 
@@ -60,7 +66,7 @@ Each service's total on the latest bill is shown too. Contact Mobile isn't inclu
 
 - **It isn't live.** Contact publishes usage a day or more late. The integration checks every 6 hours, or sooner after a problem. For live power you need a hardware monitor.
 - **Gas, LPG and older electricity meters have monthly figures only.** They get a statistic with "monthly" in its name, which puts each month's total on the 1st.
-- **Usage costs exclude GST**, as they do on Contact's own graphs. They include the daily charge and levies, but not discounts or credits. Rates and bill totals include GST, except solar rates.
+- **Usage costs exclude GST** unless you [turn it on](#including-gst). They include the daily charge and levies, but not discounts or credits. Rates and bill totals always include GST, except solar rates.
 - **Rates come from your latest bill**, so they lag a price change until the next bill. If the bill lists two prices for one charge, both are shown, one of them marked "(other price)". A charge is left out if its own figures don't add up clearly.
 - Your name, address and any medical or vulnerability flags on the account are never shown as sensors.
 - Off-peak and free figures are Contact's own `offpeakValue` and `unchargedValue` fields, whose exact meaning may vary by plan.

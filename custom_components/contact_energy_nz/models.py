@@ -436,7 +436,17 @@ def _price_scale(charge: dict[str, Any], quantity: str) -> float | None:
     return next((s for s in _PRICE_SCALES if abs(ratio / s - 1) < 0.03), 0)
 
 
-def parse_usage(row: dict[str, Any]) -> tuple[datetime, Usage] | None:
+def change_gst(cost: float, include: bool) -> float:
+    """Add GST to a cost, or take it off again.
+
+    Rounded so that doing one and then the other gives back the same cost.
+    """
+    return round(cost * GST if include else cost / GST, 5)
+
+
+def parse_usage(
+    row: dict[str, Any], include_gst: bool = False
+) -> tuple[datetime, Usage] | None:
     """Read one usage record; None if it has no time or no usage yet."""
     energy = number(row.get("value"))
     unit = row.get("unit")
@@ -448,20 +458,28 @@ def parse_usage(row: dict[str, Any]) -> tuple[datetime, Usage] | None:
         return None
     if start.tzinfo is None or not _is_real(start):
         return None
+
+    def cost(key: str) -> float | None:
+        # Contact leaves GST out of these.
+        found = number(row.get(key))
+        return change_gst(found, True) if include_gst and found is not None else found
+
     return start, Usage(
         energy=energy,
-        cost=number(row.get("dollarValue")),
+        cost=cost("dollarValue"),
         offpeak_energy=number(row.get("offpeakValue")),
-        offpeak_cost=number(row.get("offpeakDollarValue")),
+        offpeak_cost=cost("offpeakDollarValue"),
         free_energy=number(row.get("unchargedValue")),
     )
 
 
-def parse_hours(rows: list[dict[str, Any]]) -> dict[datetime, Usage]:
+def parse_hours(
+    rows: list[dict[str, Any]], include_gst: bool = False
+) -> dict[datetime, Usage]:
     """Return hourly usage keyed by the start of the hour in UTC."""
     hours = {}
     for row in rows:
-        if parsed := parse_usage(row):
+        if parsed := parse_usage(row, include_gst):
             start, usage = parsed
             hours[start.astimezone(UTC).replace(minute=0, second=0, microsecond=0)] = (
                 usage
@@ -469,11 +487,13 @@ def parse_hours(rows: list[dict[str, Any]]) -> dict[datetime, Usage]:
     return hours
 
 
-def parse_months(rows: list[dict[str, Any]]) -> dict[date, Usage]:
+def parse_months(
+    rows: list[dict[str, Any]], include_gst: bool = False
+) -> dict[date, Usage]:
     """Return monthly usage keyed by the first day of the month."""
     months = {}
     for row in rows:
-        if parsed := parse_usage(row):
+        if parsed := parse_usage(row, include_gst):
             start, usage = parsed
             months[start.date().replace(day=1)] = usage
     return months

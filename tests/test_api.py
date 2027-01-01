@@ -223,6 +223,27 @@ def test_unpublished_hours_are_skipped():
     )
 
 
+def test_gst_is_added_only_to_costs():
+    row = {
+        "date": "2026-11-01T00:00:00.000+13:00",
+        "value": "2.000",
+        "dollarValue": "0.500",
+        "offpeakValue": "1.000",
+        "offpeakDollarValue": None,
+        "unchargedValue": "0.00",
+    }
+    for parse in (models.parse_hours, models.parse_months):
+        assert list(parse([row]).values()) == [models.Usage(2, 0.5, 1, None, 0)]
+        found = parse([row], include_gst=True)
+        assert list(found.values()) == [models.Usage(2, 0.575, 1, None, 0)]
+
+
+def test_adding_and_removing_gst_gives_back_the_same_cost():
+    for tenths_of_a_cent in range(-2000, 20000):
+        cost = tenths_of_a_cent / 1000
+        assert models.change_gst(models.change_gst(cost, True), False) == cost
+
+
 @pytest.mark.parametrize(
     ("price", "amount"),
     [("0.2", "20.00"), ("20", "20.00"), ("0.23", "20.00"), ("23", "20.00")],

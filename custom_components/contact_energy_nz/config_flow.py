@@ -6,11 +6,17 @@ from collections.abc import Mapping
 import logging
 from typing import Any
 
-from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlowWithReload,
+)
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
+    BooleanSelector,
     TextSelector,
     TextSelectorConfig,
     TextSelectorType,
@@ -18,7 +24,7 @@ from homeassistant.helpers.selector import (
 import voluptuous as vol
 
 from .api import CannotConnect, ContactEnergyClient, InvalidAuth
-from .const import DOMAIN, MANUFACTURER
+from .const import CONF_INCLUDE_GST, DOMAIN, MANUFACTURER
 from .coordinator import accounts_shown
 from .models import account_ids
 
@@ -36,6 +42,9 @@ USER_SCHEMA = vol.Schema(
     }
 )
 PASSWORD_SCHEMA = vol.Schema({vol.Required(CONF_PASSWORD): _PASSWORD})
+OPTIONS_SCHEMA = vol.Schema(
+    {vol.Required(CONF_INCLUDE_GST, default=False): BooleanSelector()}
+)
 
 
 def new_title(hass: HomeAssistant) -> str:
@@ -56,6 +65,12 @@ class ContactEnergyConfigFlow(ConfigFlow, domain=DOMAIN):
 
     VERSION = 1
     MINOR_VERSION = 2
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: ConfigEntry) -> ContactEnergyOptionsFlow:
+        """Return the handler for the settings."""
+        return ContactEnergyOptionsFlow()
 
     async def _async_check(
         self, email: str, password: str
@@ -127,4 +142,21 @@ class ContactEnergyConfigFlow(ConfigFlow, domain=DOMAIN):
             data_schema=PASSWORD_SCHEMA,
             description_placeholders={"email": entry.data[CONF_EMAIL]},
             errors=errors,
+        )
+
+
+class ContactEnergyOptionsFlow(OptionsFlowWithReload):
+    """Handle the settings, setting the login up again if they change."""
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Ask whether usage costs should include GST."""
+        if user_input is not None:
+            return self.async_create_entry(data=user_input)
+        return self.async_show_form(
+            step_id="init",
+            data_schema=self.add_suggested_values_to_schema(
+                OPTIONS_SCHEMA, self.config_entry.options
+            ),
         )

@@ -7,6 +7,7 @@ from typing import Any
 
 from homeassistant.core import HomeAssistant
 
+from .const import CONF_INCLUDE_GST
 from .coordinator import ContactEnergyConfigEntry
 
 
@@ -17,6 +18,7 @@ async def async_get_config_entry_diagnostics(
     found: dict[str, Any] = {
         "note": "Field names and types only. No values from your account are included.",
         "state": entry.state.value,
+        "costs_include_gst": entry.options.get(CONF_INCLUDE_GST, False),
     }
     # Missing if setup hasn't run, and has no account data if setup failed.
     runtime = getattr(entry, "runtime_data", None)

@@ -619,6 +619,11 @@ class UsageSensor(ContactEnergyEntity[UsageCoordinator], SensorEntity):
         )
         self.entity_description = description
         self._contract_id = contract.contract_id
+        if (
+            coordinator.include_gst
+            and description.device_class is SensorDeviceClass.MONETARY
+        ):
+            self._attr_translation_key = f"{description.key}_incl_gst"
 
     @property
     def available(self) -> bool:

@@ -1,11 +1,17 @@
 """Tests inside a real Home Assistant with a real recorder."""
 
 from datetime import datetime, timedelta
+from functools import partial
 import json
 from unittest.mock import patch
 
-from homeassistant.components.recorder.statistics import statistics_during_period
+from homeassistant.components.recorder.statistics import (
+    async_add_external_statistics,
+    get_metadata,
+    statistics_during_period,
+)
 from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
+from homeassistant.core import CoreState
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.recorder import get_instance
@@ -15,10 +21,16 @@ from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
 from pytest_homeassistant.components.recorder.common import async_wait_recording_done
 
 from custom_components.contact_energy_nz.const import DOMAIN
+from custom_components.contact_energy_nz.coordinator import UsageCoordinator
 from custom_components.contact_energy_nz.diagnostics import (
     async_get_config_entry_diagnostics,
 )
-from custom_components.contact_energy_nz.history import async_store_broadband
+from custom_components.contact_energy_nz.history import (
+    async_flush,
+    async_store,
+    async_store_broadband,
+)
+from custom_components.contact_energy_nz.models import Usage
 
 from .fake import ACCOUNT, BILL, EMAIL, NZ, PASSWORD, PLAN, FakeContact
 
@@ -237,10 +249,15 @@ async def test_history_is_fetched_again_if_it_is_deleted(hass, contact):
     assert_continuous(rows, contact.history_from, contact.published_to)
 
 
-async def test_interrupted_import_carries_on(hass, contact):
+@pytest.mark.parametrize("new_service", [False, True])
+async def test_interrupted_import_carries_on(hass, contact, new_service):
     contact.ranges_work = False
     contact.history_from = contact.published_to - timedelta(days=200)
     entry = add_login(hass)
+    if new_service:
+        contact.account = account_with([])
+        await setup(hass, entry)
+        contact.account = ACCOUNT
 
     def on_usage(contract, interval, day):
         if day == contact.published_to - timedelta(days=120):
@@ -248,10 +265,14 @@ async def test_interrupted_import_carries_on(hass, contact):
             hass.async_create_task(hass.config_entries.async_unload(entry.entry_id))
 
     contact.on_usage = on_usage
-    await setup(hass, entry)
+    if new_service:
+        await entry.runtime_data.account.async_refresh()
+        await finish(hass)
+    else:
+        await setup(hass, entry)
     assert entry.state is ConfigEntryState.NOT_LOADED
     saved = {str(day) for day in days_of(await stored(hass, "consumption"))}
-    assert len(saved) > 60
+    assert 60 < len(saved) < 180
 
     contact.calls.clear()
     await setup(hass, entry)
@@ -260,6 +281,55 @@ async def test_interrupted_import_carries_on(hass, contact):
     # Besides the newest days, nothing that was saved is asked for again.
     asked = {first for first, last in hourly_requests(contact) if first == last}
     assert len(asked & saved) < 10
+
+
+async def test_interrupted_save_loses_no_costs(hass, contact):
+    """A day with usage isn't asked for again, so that has to be saved last."""
+    older = []
+
+    def save(hass, metadata, rows):
+        ours = metadata["statistic_id"].startswith(f"{DOMAIN}:111_")
+        if ours and rows[0]["start"] < dt_util.utcnow() - timedelta(days=30):
+            older.append(metadata["statistic_id"])
+            if len(older) == 2:
+                raise OSError("Interrupted")
+        async_add_external_statistics(hass, metadata, rows)
+
+    with patch(f"{PACKAGE}.history.async_add_external_statistics", save):
+        entry = await setup(hass)
+    assert len(older) == 2
+    await update_usage(hass, entry)
+    rows = await stored(hass, "consumption")
+    assert_continuous(rows, contact.history_from, contact.published_to)
+    assert_costs(await stored(hass, "cost"), 0.25, len(rows))
+
+
+async def test_history_is_noted_as_complete_only_once_saved(hass, contact):
+    """That outlasts a crash, so anything lost after it would never be asked for."""
+    unsaved, when_noted = [], []
+    set_done = UsageCoordinator._set_done
+
+    def save(hass, metadata, rows):
+        unsaved.append(metadata["statistic_id"])
+        async_add_external_statistics(hass, metadata, rows)
+
+    async def flush(hass):
+        await async_flush(hass)
+        unsaved.clear()
+
+    def note(self, contract_id, done):
+        if done:
+            when_noted.append(list(unsaved))
+        set_done(self, contract_id, done)
+
+    with (
+        patch(f"{PACKAGE}.history.async_add_external_statistics", save),
+        patch(f"{PACKAGE}.coordinator.async_flush", flush),
+        patch.object(UsageCoordinator, "_set_done", note),
+    ):
+        entry = await setup(hass)
+    assert entry.data["history_done"] == ["111"]
+    assert when_noted == [[]]
 
 
 async def test_closed_service_needs_few_requests(hass, contact):
@@ -323,6 +393,109 @@ async def test_config_flow(hass, contact):
     assert result["title"] == "Contact Energy"
     assert result["data"] == {"email": EMAIL, "password": PASSWORD}
     await finish(hass)
+
+
+async def choose_gst(hass, entry, include):
+    """Change the setting on its form, which sets the login up again."""
+    forms = hass.config_entries.options
+    form = await forms.async_init(entry.entry_id)
+    assert form["type"] == "form"
+    result = await forms.async_configure(form["flow_id"], {"include_gst": include})
+    assert result["type"] == "create_entry"
+
+
+async def name_of(hass, suffix, owner="111"):
+    stat_id = f"{DOMAIN}:{owner}_{suffix}"
+    found = await get_instance(hass).async_add_executor_job(
+        partial(get_metadata, hass, statistic_ids={stat_id})
+    )
+    return found[stat_id][1]["name"]
+
+
+async def test_costs_can_include_gst(hass, contact):
+    entry = await setup(hass)
+    registry = er.async_get(hass)
+    entities = er.async_entries_for_config_entry(registry, entry.entry_id)
+    ids = {entity.unique_id: entity.entity_id for entity in entities}
+    usage, costs = await stored(hass, "consumption"), await stored(hass, "cost")
+    assert_costs(costs, 0.25, len(usage))
+    assert await name_of(hass, "cost") == "Contact Energy 111 cost excl. GST"
+
+    await choose_gst(hass, entry, True)
+    await finish(hass)
+    assert_costs(await stored(hass, "cost"), 0.2875, len(usage))
+    assert await name_of(hass, "cost") == "Contact Energy 111 cost incl. GST"
+    months = await stored(hass, "monthly_cost", "222")
+    assert [row["state"] for row in months] == [28.75, 14.375]
+    assert float(state(hass, "111_month_cost")) == 14.375
+    assert float(state(hass, "111_day_cost")) == pytest.approx(
+        float(state(hass, "111_day_energy")) * 0.2875
+    )
+    shown = hass.states.get(ids["111_month_cost"])
+    assert shown.name.endswith("This month cost (incl. GST)")
+    diagnostics = await async_get_config_entry_diagnostics(hass, entry)
+    assert diagnostics["costs_include_gst"] is True
+    # Everything else stays as it was.
+    assert await stored(hass, "consumption") == usage
+    assert float(state(hass, "111_rate_peak")) == pytest.approx(0.23)
+    entities = er.async_entries_for_config_entry(registry, entry.entry_id)
+    assert {entity.unique_id: entity.entity_id for entity in entities} == ids
+
+    await choose_gst(hass, entry, False)
+    await finish(hass)
+    assert await stored(hass, "cost") == costs
+    assert await name_of(hass, "cost") == "Contact Energy 111 cost excl. GST"
+    assert float(state(hass, "111_month_cost")) == 12.5
+
+
+async def test_past_costs_follow_the_gst_setting_when_contact_is_down(hass, contact):
+    entry = await setup(hass)
+    # From before this home had a smart meter, and named as the first version did
+    start = (dt_util.utcnow() - timedelta(days=500)).replace(
+        minute=0, second=0, microsecond=0
+    )
+    with patch(f"{PACKAGE}.history.EXCLUDES_GST", ""):
+        await async_store(hass, "111_monthly", "Old", {start: Usage(100, 20)}, False)
+    await async_wait_recording_done(hass)
+    assert await name_of(hass, "monthly_cost") == "Old cost"
+
+    contact.broken = {"/usage/v2/111": 502, "/usage/v2/222": 502}
+    await choose_gst(hass, entry, True)
+    await finish(hass)
+    assert state(hass, "111_month_cost") == "unavailable"
+    rows = await stored(hass, "consumption")
+    assert_costs(await stored(hass, "cost"), 0.2875, len(rows))
+    assert_costs(await stored(hass, "monthly_cost"), 23, 1)
+    months = await stored(hass, "monthly_cost", "222")
+    assert [row["state"] for row in months] == [28.75, 14.375]
+
+
+async def test_gst_setting_changed_just_before_a_restart(hass, contact):
+    entry = await setup(hass)
+    await hass.config_entries.async_unload(entry.entry_id)
+    hass.config_entries.async_update_entry(entry, options={"include_gst": True})
+    hass.set_state(CoreState.starting)
+    await setup(hass, entry)
+    rows = await stored(hass, "consumption")
+    assert_costs(await stored(hass, "cost"), 0.2875, len(rows))
+    assert await name_of(hass, "cost") == "Contact Energy 111 cost incl. GST"
+
+
+async def test_gst_setting_changed_during_the_first_import(hass, contact):
+    contact.ranges_work = False
+    entry = add_login(hass)
+
+    def on_usage(contract, interval, day):
+        if day == contact.published_to - timedelta(days=50):
+            contact.on_usage = None
+            hass.async_create_task(choose_gst(hass, entry, True))
+
+    contact.on_usage = on_usage
+    await setup(hass, entry)
+    assert entry.options == {"include_gst": True}
+    rows = await stored(hass, "consumption")
+    assert_continuous(rows, contact.history_from, contact.published_to)
+    assert_costs(await stored(hass, "cost"), 0.2875, len(rows))
 
 
 async def test_account_on_two_logins_is_shown_once(hass, contact, caplog):
@@ -582,6 +755,13 @@ def assert_continuous(rows, first_day, last_day):
     assert max(gaps) <= 2 * 3600
     assert sum(gap > 3600 for gap in gaps) <= 1
     assert [row["sum"] for row in rows] == pytest.approx(range(1, len(rows) + 1))
+
+
+def assert_costs(rows, each, count):
+    """Check that every row has the same cost, and that the totals add up."""
+    assert [row["state"] for row in rows] == pytest.approx([each] * count)
+    totals = [each * n for n in range(1, count + 1)]
+    assert [row["sum"] for row in rows] == pytest.approx(totals)
 
 
 @pytest.mark.parametrize("ranges_work", [True, False])
