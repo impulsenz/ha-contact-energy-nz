@@ -33,7 +33,10 @@ jobs:
       - run: >-
           uv pip install --system habluetooth -c
           "$(python -c 'import homeassistant, os; print(os.path.dirname(homeassistant.__file__))')/package_constraints.txt"
-      - run: pytest -q --tb=short --durations=5 --splits 10 --group ${{ matrix.part }}
+      # Deals the tests out one by one, as the slow ones are next to each other.
+      - run: >-
+          pytest -q --tb=short --durations=5 --splits 10 --group ${{ matrix.part }}
+          --splitting-algorithm least_duration
   hassfest:
     runs-on: ubuntu-latest
     steps:

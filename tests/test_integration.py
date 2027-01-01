@@ -228,7 +228,7 @@ async def test_late_costs_are_added(hass, contact):
 
 
 async def test_history_is_fetched_again_if_it_is_deleted(hass, contact):
-    contact.history_from = contact.published_to - timedelta(days=200)
+    contact.history_from = contact.published_to - timedelta(days=120)
     entry = await setup(hass)
     await update_usage(hass, entry)
     get_instance(hass).async_clear_statistics(
