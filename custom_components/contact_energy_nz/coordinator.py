@@ -13,6 +13,7 @@ from typing import Any, NamedTuple
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.debounce import Debouncer
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -24,11 +25,14 @@ from .const import (
     CONF_INCLUDE_GST,
     DOMAIN,
     HISTORY_DAYS,
+    MAX_ACCOUNTS,
     MAX_FAILED_DAYS,
+    MAX_SERVICES,
     MAX_STALLED_UPDATES,
     NZ_TIME_ZONE,
     RANGE_DAYS,
     RECENT_DAYS,
+    REQUEST_COOLDOWN,
     REQUEST_SPACING,
     RETRY_INTERVAL,
     SAVE_HOURS,
@@ -96,6 +100,9 @@ class _Coordinator[DataT](DataUpdateCoordinator[DataT]):
             config_entry=entry,
             name=f"{DOMAIN} {name}",
             update_interval=UPDATE_INTERVAL,
+            request_refresh_debouncer=Debouncer(
+                hass, _LOGGER, cooldown=REQUEST_COOLDOWN, immediate=True
+            ),
         )
         self.client = client
         # Whether this update has had a problem, and how many in a row have
@@ -178,6 +185,9 @@ class AccountCoordinator(_Coordinator[AccountData]):
         super().__init__(hass, entry, client, "account")
         # Device registry ids by account id, filled in when accounts are found.
         self.device_ids: dict[str, str] = {}
+        # Ids of the accounts and services found since this login was set up
+        self._accounts: set[str] = set()
+        self._services: set[str] = set()
         # Days that Contact has no broadband usage for, by account id
         self._no_broadband: dict[str, set[date]] = {}
 
@@ -186,6 +196,7 @@ class AccountCoordinator(_Coordinator[AccountData]):
         found = account_ids(first)
         taken = accounts_shown(self.hass, before=self.config_entry)
         ids = [account_id for account_id in found if account_id not in taken]
+        ids = _first_ones(ids, self._accounts, MAX_ACCOUNTS, "accounts")
         self._remember(CONF_ACCOUNTS, ids)
         # Each answer can take seconds, so ask about all the accounts together.
         answers = {
@@ -208,6 +219,8 @@ class AccountCoordinator(_Coordinator[AccountData]):
             for contract in parse_contracts(account_id, answer.detail):
                 data.contracts[contract.contract_id] = contract
         self._add_plans(data, answers)
+        services = _first_ones(data.contracts, self._services, MAX_SERVICES, "services")
+        data.contracts = {i: data.contracts[i] for i in services}
         # Only ask about broadband where there is something besides energy.
         others = dict.fromkeys(
             c.account_id for c in data.contracts.values() if not c.is_energy
@@ -283,8 +296,13 @@ class AccountCoordinator(_Coordinator[AccountData]):
             if day not in stored and day not in nothing
         ]
         try:
+            # Ignore anything outside the days that could be asked for.
             periods, days = [
-                parse_broadband(answer, NZ_TIME_ZONE)
+                {
+                    day: used
+                    for day, used in parse_broadband(answer, NZ_TIME_ZONE).items()
+                    if limit <= day <= today
+                }
                 for answer in await asyncio.gather(
                     self.client.async_get_broadband(
                         account_id, "monthly", today - timedelta(days=100), today
@@ -435,14 +453,16 @@ class UsageCoordinator(_Coordinator[dict[str, UsageData]]):
 
     async def _async_months(self, contract: Contract) -> dict[date, Usage]:
         today = dt_util.now(NZ_TIME_ZONE).date()
+        first = (today - timedelta(days=HISTORY_DAYS)).replace(day=1)
         rows = await self.client.async_get_usage(
-            contract.account_id,
-            contract.contract_id,
-            "monthly",
-            (today - timedelta(days=HISTORY_DAYS)).replace(day=1),
-            today,
+            contract.account_id, contract.contract_id, "monthly", first, today
         )
-        return parse_months(rows, self.include_gst)
+        # Ignore anything outside the months that were asked for.
+        return {
+            month: usage
+            for month, usage in parse_months(rows, self.include_gst).items()
+            if first <= month <= today
+        }
 
     async def _async_save_months(
         self, contract: Contract, months: dict[date, Usage]
@@ -674,6 +694,21 @@ class UsageCoordinator(_Coordinator[dict[str, UsageData]]):
         if monthly:
             contract_id, name = f"{contract_id}_monthly", f"{name} monthly"
         await async_store(self.hass, contract_id, name, hours, self.include_gst)
+
+
+def _first_ones(ids: Iterable[str], seen: set[str], limit: int, what: str) -> list[str]:
+    """Return the ids that are among the first ones ever seen, up to a limit.
+
+    Counts those from earlier answers too, in case every answer has different ones.
+    """
+    found = list(ids)
+    for item in found:
+        if len(seen) < limit:
+            seen.add(item)
+    allowed = [item for item in found if item in seen]
+    if len(allowed) < len(found):
+        _LOGGER.warning("Only the first %s %s on this login are shown", limit, what)
+    return allowed
 
 
 def _days_between(first: date, end: date) -> list[date]:

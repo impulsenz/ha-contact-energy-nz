@@ -6,6 +6,7 @@ from collections.abc import Mapping
 import logging
 from typing import Any
 
+from aiohttp import ClientSession, DummyCookieJar
 from homeassistant.config_entries import (
     ConfigEntry,
     ConfigFlow,
@@ -14,7 +15,7 @@ from homeassistant.config_entries import (
 )
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.selector import (
     BooleanSelector,
     TextSelector,
@@ -60,6 +61,14 @@ def new_title(hass: HomeAssistant) -> str:
     return title
 
 
+def new_session(hass: HomeAssistant) -> ClientSession:
+    """Return a session that keeps no cookies, so that two logins can't get mixed up.
+
+    Home Assistant closes it when the login is unloaded, or else when it stops.
+    """
+    return async_create_clientsession(hass, cookie_jar=DummyCookieJar())
+
+
 class ContactEnergyConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle setup and signing in again."""
 
@@ -76,9 +85,7 @@ class ContactEnergyConfigFlow(ConfigFlow, domain=DOMAIN):
         self, email: str, password: str
     ) -> tuple[list[str], dict[str, str]]:
         """Try the login, and return its accounts and any form errors."""
-        client = ContactEnergyClient(
-            async_get_clientsession(self.hass), email, password
-        )
+        client = ContactEnergyClient(new_session(self.hass), email, password)
         try:
             response = await client.async_get_account()
         except InvalidAuth:

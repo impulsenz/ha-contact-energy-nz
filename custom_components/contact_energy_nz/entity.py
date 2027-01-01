@@ -11,7 +11,7 @@ from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, MANUFACTURER
+from .const import DOMAIN, MANUFACTURER, MAX_ENTITIES
 from .coordinator import AccountCoordinator, ContactEnergyConfigEntry, UsageCoordinator
 from .models import BROADBAND, OTHER, Contract, text
 
@@ -33,7 +33,7 @@ def add_when_found(
     def add_new() -> None:
         new = []
         for entity in find():
-            if entity.unique_id not in known:
+            if entity.unique_id not in known and len(known) < MAX_ENTITIES:
                 known.add(entity.unique_id)
                 new.append(entity)
         if new:

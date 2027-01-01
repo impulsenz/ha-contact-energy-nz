@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, fields
 from datetime import UTC, date, datetime, tzinfo
-import math
+import re
 from typing import Any
 
 ELECTRICITY = "electricity"
@@ -14,6 +14,8 @@ BROADBAND = "broadband"
 OTHER = "other"
 # Added to a charge's name for the first price, when a bill lists two
 OTHER_PRICE = " (other price)"
+# Most objects read from one list. The longest real one has 15 months of days.
+MAX_ITEMS = 1000
 
 
 @dataclass(frozen=True)
@@ -138,14 +140,17 @@ def has_path(data: Any, *path: str) -> bool:
 
 
 def number(value: Any) -> float | None:
-    """Read a finite number that may be sent as text."""
+    """Read a number that may be sent as text, unless it is too big to be real.
+
+    Even one of those would spoil a running total for good.
+    """
     if value is None or isinstance(value, bool):
         return None
     try:
         result = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return result if math.isfinite(result) else None
+    return result if abs(result) < 1e10 else None
 
 
 def money(value: Any) -> float | None:
@@ -156,10 +161,17 @@ def money(value: Any) -> float | None:
 
 
 def text(value: Any) -> str | None:
-    """Read non-empty text short enough to be a state."""
-    if not isinstance(value, str) or not value.strip():
+    """Read non-empty text short enough to be a state.
+
+    It ends up in names and logs, so line breaks become spaces and other characters
+    that can't be seen are left out. So are < and >, as Home Assistant's pages have had
+    flaws that let a name run code.
+    """
+    if not isinstance(value, str):
         return None
-    return value.strip()[:255]
+    line = " ".join(value[:1000].split())
+    shown = "".join(c for c in line if c.isprintable() and c not in "<>")
+    return shown.strip()[:255] or None
 
 
 def day(value: Any) -> date | None:
@@ -189,11 +201,17 @@ def _is_real(moment: date) -> bool:
     return 1990 <= moment.year < 9999
 
 
+# Up to 64 plain characters other than < and >, with a letter or digit among them. Ids
+# are used in addresses, where ".." would lead somewhere else, and in some names.
+_ID = re.compile(r"(?=[^A-Za-z0-9]{0,63}[A-Za-z0-9])[ -;=?-~]{1,64}")
+
+
 def identifier(value: Any) -> str | None:
     """Read an id sent as text or a whole number."""
     if isinstance(value, bool) or not isinstance(value, (str, int)):
         return None
-    return str(value).strip() or None
+    found = str(value).strip()
+    return found if _ID.fullmatch(found) else None
 
 
 def account_ids(response: dict[str, Any]) -> list[str]:
@@ -244,7 +262,9 @@ def _contract_kind(item: dict[str, Any]) -> str:
 def items(data: Any, *path: str) -> list[dict[str, Any]]:
     """Return the objects in a nested list; empty if it isn't there."""
     found = lookup(data, *path)
-    return [i for i in found if isinstance(i, dict)] if isinstance(found, list) else []
+    if not isinstance(found, list):
+        return []
+    return [item for item in found[:MAX_ITEMS] if isinstance(item, dict)]
 
 
 def merge_plans(
@@ -255,35 +275,39 @@ def merge_plans(
     Broadband bundled with energy has the same contract id as the energy, so it
     gets a key of its own.
     """
-    for premise in items(response, "premises"):
-        for service in items(premise, "services"):
-            contract_id = identifier(lookup(service, "contract", "contractId"))
-            if contract_id is None:
-                continue
-            details = service.get("planDetails")
-            name = text(lookup(details, "externalPlanDescription"))
-            label = text(service.get("serviceDescription"))
-            kinds = (service.get("serviceType"), label)
-            if BROADBAND in [str(kind).lower() for kind in kinds]:
-                # Contact's website shows this as the broadband plan's name.
-                name = text(service.get("consumptionRangeDescription")) or name
-                label = BROADBAND
-                if contract_id in energy_ids:
-                    contract_id = _bundled_id(contract_id)
-            found = {
-                "name": name,
-                "service": label,
-                "start": day(lookup(details, "benefitStartDate")),
-                "end": day(lookup(details, "benefitEndDate")),
-                "exit_fee": money(lookup(details, "earlyTerminationFeeAmount")),
-                "monthly_price": money(
-                    lookup(details, "price", "gstInclusiveMonthlyPrice")
-                ),
-            }
-            plan = plans.setdefault(contract_id, Plan())
-            for name, value in found.items():
-                if value is not None:
-                    setattr(plan, name, value)
+    services = [
+        service
+        for premise in items(response, "premises")
+        for service in items(premise, "services")
+    ]
+    for service in services[:MAX_ITEMS]:
+        contract_id = identifier(lookup(service, "contract", "contractId"))
+        if contract_id is None:
+            continue
+        details = service.get("planDetails")
+        name = text(lookup(details, "externalPlanDescription"))
+        label = text(service.get("serviceDescription"))
+        kinds = (service.get("serviceType"), label)
+        if BROADBAND in [str(kind).lower() for kind in kinds]:
+            # Contact's website shows this as the broadband plan's name.
+            name = text(service.get("consumptionRangeDescription")) or name
+            label = BROADBAND
+            if contract_id in energy_ids:
+                contract_id = _bundled_id(contract_id)
+        found = {
+            "name": name,
+            "service": label,
+            "start": day(lookup(details, "benefitStartDate")),
+            "end": day(lookup(details, "benefitEndDate")),
+            "exit_fee": money(lookup(details, "earlyTerminationFeeAmount")),
+            "monthly_price": money(
+                lookup(details, "price", "gstInclusiveMonthlyPrice")
+            ),
+        }
+        plan = plans.setdefault(contract_id, Plan())
+        for name, value in found.items():
+            if value is not None:
+                setattr(plan, name, value)
 
 
 def parse_broadband(

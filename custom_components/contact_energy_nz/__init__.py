@@ -4,10 +4,9 @@ from __future__ import annotations
 
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, Platform
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import ContactEnergyClient
-from .config_flow import new_title
+from .config_flow import new_session, new_title
 from .const import CONF_HISTORY_DONE
 from .coordinator import (
     AccountCoordinator,
@@ -25,13 +24,15 @@ async def async_setup_entry(
 ) -> bool:
     """Set up one Contact Energy login."""
     email, password = entry.data[CONF_EMAIL], entry.data[CONF_PASSWORD]
+    session = new_session(hass)
     # If the last try failed, keep its client, which knows how long to wait before
-    # sending the password again.
+    # sending the password again. That try's session has been closed.
     earlier: ContactEnergyRuntime | None = getattr(entry, "runtime_data", None)
     if earlier is not None and earlier.client.can_carry_on(email, password):
         client = earlier.client
+        client.session = session
     else:
-        client = ContactEnergyClient(async_get_clientsession(hass), email, password)
+        client = ContactEnergyClient(session, email, password)
     account = AccountCoordinator(hass, entry, client)
     usage = UsageCoordinator(hass, entry, client, account)
     # Set before anything can fail, so that diagnostics can show what went wrong.

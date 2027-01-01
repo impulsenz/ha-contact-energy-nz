@@ -28,8 +28,17 @@ class FakeResponse:
         if self.contact:
             self.contact.open -= 1
 
-    async def json(self, content_type=None):
-        return json.loads(json.dumps(self._data))
+    @property
+    def content(self):
+        return self
+
+    async def iter_chunked(self, size):
+        """Give the answer in pieces, as a real one would be."""
+        body = self._data
+        if not isinstance(body, bytes):
+            body = json.dumps(body).encode()
+        for start in range(0, len(body), size):
+            yield body[start : start + size]
 
 
 class FakeContact:
@@ -38,7 +47,8 @@ class FakeContact:
     def __init__(self, email=EMAIL):
         self.email = email
         self.password = PASSWORD
-        # A status to answer with, or an error to raise, by how the path starts
+        # A status or FakeResponse to answer with, or an error to raise, by how the path
+        # starts
         self.broken = {}
         # How many requests are waiting for an answer now, and at the most
         self.open = self.most_open = 0
@@ -62,6 +72,8 @@ class FakeContact:
         self.costs_to = None
         # The first of a run of days that all have broadband usage
         self.broadband_from = None
+        # Dates to give monthly and broadband usage for, whatever was asked for
+        self.odd_dates = []
 
     def request(self, method, url, **kwargs):
         response = self._answer(method, url.split(".net", 1)[1], **kwargs)
@@ -76,9 +88,11 @@ class FakeContact:
             self.logins += 1
         for start, problem in self.broken.items():
             if path.startswith(start):
+                if isinstance(problem, Exception):
+                    raise problem
                 if isinstance(problem, int):
                     return FakeResponse(problem, {})
-                raise problem
+                return problem
         if path == "/login/v2":
             if json != {"username": self.email, "password": self.password}:
                 return FakeResponse(401, {})
@@ -119,6 +133,7 @@ class FakeContact:
                         ),
                         50,
                     ),
+                    *(_row(moment, 7) for moment in self.odd_dates),
                 ],
             )
         end = date.fromisoformat(params["to"])
@@ -148,6 +163,10 @@ class FakeContact:
         usage = [
             {"rangeStart": str(end - timedelta(days=gap)), "totalGigabytes": size}
             for gap, size in used.items()
+        ]
+        usage += [
+            {"rangeStart": moment.isoformat(), "totalGigabytes": 7}
+            for moment in self.odd_dates
         ]
         return {"services": [{"usage": usage}]}
 

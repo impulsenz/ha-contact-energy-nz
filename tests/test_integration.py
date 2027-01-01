@@ -6,6 +6,7 @@ from functools import partial
 import json
 from unittest.mock import patch
 
+from aiohttp import DummyCookieJar
 from homeassistant.components.recorder.statistics import (
     async_add_external_statistics,
     get_metadata,
@@ -15,7 +16,9 @@ from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
 from homeassistant.core import CoreState
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.recorder import get_instance
+from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 import pytest
 from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
@@ -44,8 +47,7 @@ NORMAL = timedelta(hours=6)
 def contact(recorder_mock, enable_custom_integrations):
     fake = FakeContact()
     with (
-        patch(f"{PACKAGE}.async_get_clientsession", return_value=fake),
-        patch(f"{PACKAGE}.config_flow.async_get_clientsession", return_value=fake),
+        patch(f"{PACKAGE}.config_flow.async_create_clientsession", return_value=fake),
         patch(f"{PACKAGE}.coordinator.REQUEST_SPACING", 0),
     ):
         yield fake
@@ -108,12 +110,12 @@ def watch_saving():
         yield unsaved
 
 
-async def stored(hass, suffix, owner="111"):
+async def stored(hass, suffix, owner="111", since=None):
     stat_id = f"{DOMAIN}:{owner}_{suffix}"
     found = await get_instance(hass).async_add_executor_job(
         statistics_during_period,
         hass,
-        dt_util.utcnow() - timedelta(days=600),
+        since or dt_util.utcnow() - timedelta(days=600),
         None,
         {stat_id},
         "hour",
@@ -588,6 +590,139 @@ async def test_setup_retries_do_not_resend_the_password(hass, contact):
     await let_pass(hass, SOON)
     assert entry.state is ConfigEntryState.LOADED
     assert contact.logins == 2
+
+
+async def test_each_try_has_a_session_of_its_own_without_cookies(hass, contact):
+    sessions = []
+
+    def create(hass, **kwargs):
+        """Make a real session, but have the stand-in answer its requests."""
+        session = async_create_clientsession(hass, **kwargs)
+
+        def request(*args, **kwargs):
+            assert not session.closed
+            return contact.request(*args, **kwargs)
+
+        session.request = request
+        sessions.append(session)
+        return session
+
+    with patch(f"{PACKAGE}.config_flow.async_create_clientsession", create):
+        contact.broken = {"/accounts": 502}
+        entry = await setup(hass)
+        assert entry.state is ConfigEntryState.SETUP_RETRY
+        assert sessions[0].closed
+        contact.broken = {}
+        await let_pass(hass, SOON)
+        assert entry.state is ConfigEntryState.LOADED
+    # The client is kept between tries, and with it the sign-in.
+    assert contact.logins == 1
+    assert entry.runtime_data.client.session is sessions[-1]
+    assert all(isinstance(s.cookie_jar, DummyCookieJar) for s in sessions)
+    await hass.config_entries.async_unload(entry.entry_id)
+    assert all(s.closed for s in sessions)
+
+
+async def test_updates_that_people_ask_for_are_spaced_out(hass, contact):
+    """Anyone who can sign in to Home Assistant can ask, as often as they like."""
+    await async_setup_component(hass, "homeassistant", {})
+    await setup(hass)
+    registry = er.async_get(hass)
+    sensors = [
+        registry.async_get_entity_id("sensor", DOMAIN, key)
+        for key in ("500_balance", "111_month_energy")
+    ]
+
+    def updates():
+        """Count the updates of the account and of the usage."""
+        calls = contact.calls
+        return (
+            sum(path == "/accounts/v2" for _, path, _ in calls),
+            sum(
+                path == "/usage/v2/111" and params["interval"] == "monthly"
+                for _, path, params in calls
+            ),
+        )
+
+    assert updates() == (1, 1)
+    for seconds in range(0, 240, 20):
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=seconds))
+        await hass.services.async_call(
+            "homeassistant", "update_entity", {"entity_id": sensors}, blocking=True
+        )
+        await finish(hass)
+    assert updates() == (2, 2)
+
+    # One more update covers everything that was asked for in the meantime.
+    await let_pass(hass, timedelta(minutes=5))
+    assert updates() == (3, 3)
+
+
+async def test_only_so_many_accounts_and_services_are_shown(hass, contact, caplog):
+    def give(first):
+        """Have a login with many accounts and services that all start from a number."""
+        contact.account = account_with(
+            [{"id": str(first + n), "contractType": 2} for n in range(20)],
+            [{"id": str(first + n)} for n in range(20)],
+        )
+
+    with (
+        patch(f"{PACKAGE}.coordinator.MAX_ACCOUNTS", 3),
+        patch(f"{PACKAGE}.coordinator.MAX_SERVICES", 4),
+    ):
+        give(1000)
+        entry = await setup(hass)
+        # Different ones each time don't count as new.
+        for more in (2000, 3000):
+            give(more)
+            await entry.runtime_data.account.async_refresh()
+            await finish(hass)
+    devices = {
+        identifier
+        for device in dr.async_entries_for_config_entry(
+            dr.async_get(hass), entry.entry_id
+        )
+        for _, identifier in device.identifiers
+    }
+    assert devices == {
+        *(f"account_{i}" for i in (500, 1000, 1001)),
+        *(f"contract_{i}" for i in (1000, 1001, 1002, 1003)),
+    }
+    for what in ("3 accounts", "4 services"):
+        assert f"Only the first {what} on this login are shown" in caplog.text
+
+
+async def test_only_so_many_sensors_are_added(hass, contact):
+    contact.account = account_with(ONLY_ELECTRICITY)
+    with patch(f"{PACKAGE}.entity.MAX_ENTITIES", 20):
+        entry = await setup(hass)
+        contact.account = ACCOUNT
+        await entry.runtime_data.account.async_refresh()
+        await finish(hass)
+    sensors = er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
+    assert sum(sensor.domain == "sensor" for sensor in sensors) == 20
+
+
+async def test_only_so_many_meter_registers_are_shown(hass, contact):
+    registers = [{"id": str(n), "previousMeterReading": "1"} for n in range(200)]
+    devices = [{"id": str(n), "registers": registers} for n in range(3)]
+    contact.account = account_with(
+        [{"id": "111", "contractType": 1, "devices": devices}]
+    )
+    entry = await setup(hass)
+    sensors = er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
+    assert sum("_meter_reading_" in sensor.unique_id for sensor in sensors) == 50
+
+
+async def test_usage_outside_the_dates_asked_for_is_ignored(hass, contact):
+    contact.odd_dates = [datetime(year, 6, 1) for year in (1995, 2020, 2095, 9990)]
+    await setup(hass)
+    today = datetime.now(NZ).date()
+    for suffix, owner in (("monthly_consumption", "222"), ("broadband", "500")):
+        rows = await stored(hass, suffix, owner, since=datetime(1990, 1, 1, tzinfo=NZ))
+        assert rows
+        for day in days_of(rows):
+            assert today - timedelta(days=500) < day <= today
 
 
 async def test_changed_password_asks_to_sign_in_again(hass, contact):

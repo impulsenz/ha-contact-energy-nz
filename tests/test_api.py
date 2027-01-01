@@ -3,6 +3,7 @@
 import asyncio
 from datetime import UTC, date, datetime, timedelta
 import importlib.util
+import itertools
 import json
 from pathlib import Path
 import time
@@ -12,7 +13,26 @@ import pytest
 
 from custom_components.contact_energy_nz import api, models
 
-from .fake import ACCOUNT, EMAIL, NZ, PASSWORD, FakeContact
+from .fake import ACCOUNT, EMAIL, NZ, PASSWORD, FakeContact, FakeResponse
+
+
+def answer_with(extra):
+    """Return an answer that signs in, or gives an account, and has something extra."""
+    return b'{"token": "t", "bp": "1", "accountDetail": {}, "extra": ' + extra + b"}"
+
+
+def nested(levels):
+    return answer_with(b"[" * levels + b"]" * levels)
+
+
+# Answers that no real server would give
+ABSURD = {
+    "not JSON": answer_with(b"<html>"),
+    "too long": answer_with(b'"' + b"x" * api.MAX_BYTES + b'"'),
+    "too many values": answer_with(b"[" + b"1," * api.MAX_VALUES + b"1]"),
+    "too deep": nested(api.MAX_DEPTH + 1),
+    "far too deep": nested(40_000),
+}
 
 
 def make_client(contact, password=PASSWORD):
@@ -39,9 +59,11 @@ async def test_password_is_not_sent_again_to_a_locked_account():
     assert contact.logins == 1
 
 
-@pytest.mark.parametrize("problem", [400, 429, 503, TimeoutError()])
+@pytest.mark.parametrize("problem", [400, 429, 503, TimeoutError(), *ABSURD])
 async def test_password_is_not_sent_again_soon_after_an_unclear_answer(problem):
     contact = FakeContact()
+    if problem in ABSURD:
+        problem = FakeResponse(200, ABSURD[problem])
     contact.broken = {"/login": problem}
     client = make_client(contact)
 
@@ -69,6 +91,65 @@ async def test_password_is_not_sent_again_soon_after_an_unclear_answer(problem):
     client._sign_in_after = 0
     assert await client.async_get_account() == ACCOUNT
     assert client._sign_in_wait == 0
+
+
+async def test_password_is_not_sent_again_soon_after_a_surprise():
+    contact = FakeContact()
+    contact.broken = {"/login": KeyError()}
+    client = make_client(contact)
+    with pytest.raises(KeyError):
+        await client.async_get_account()
+    with pytest.raises(api.CannotConnect, match="next try in 5 min"):
+        await client.async_get_account()
+    assert contact.logins == 1
+
+
+@pytest.mark.parametrize("problem", ABSURD)
+async def test_absurd_answer_is_a_failed_request(problem):
+    contact = FakeContact()
+    contact.broken = {"/accounts": FakeResponse(200, ABSURD[problem])}
+    with pytest.raises(api.CannotConnect):
+        await make_client(contact).async_get_account()
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        answer_with(b'"' + b"x" * (api.MAX_BYTES - 100) + b'"'),
+        answer_with(b"[" + b"1," * (api.MAX_VALUES - 100) + b"1]"),
+        nested(api.MAX_DEPTH),
+    ],
+    ids=["long", "many values", "deep"],
+)
+async def test_answer_within_the_limits_is_read(answer):
+    contact = FakeContact()
+    contact.broken = {"/accounts": FakeResponse(200, answer)}
+    assert await make_client(contact).async_get_account() == json.loads(answer)
+
+
+async def test_answer_that_never_ends_is_cut_off():
+    class Endless(FakeResponse):
+        sent = 0
+
+        async def iter_chunked(self, size):
+            while True:
+                self.sent += size
+                yield b" " * size
+
+    contact = FakeContact()
+    contact.broken = {"/accounts": (answer := Endless(200, None))}
+    with pytest.raises(api.CannotConnect):
+        await make_client(contact).async_get_account()
+    assert answer.sent < api.MAX_BYTES + 100_000
+
+
+async def test_empty_answer_means_there_is_nothing():
+    contact = FakeContact()
+    client = make_client(contact)
+    await client.async_get_account()
+    contact.broken = {"/usage": FakeResponse(200, b" ")}
+    dates = date(2026, 1, 1), date(2026, 2, 1)
+    assert await client.async_get_usage("500", "111", "monthly", *dates) == []
 
 
 async def test_sign_in_is_tried_again_at_once_if_it_never_connected():
@@ -168,6 +249,21 @@ async def test_shapes_hold_no_values():
     }
     for personal in ("Secret Person", "12 Example Street", "Flat 2", "a@b.invalid"):
         assert api.describe({personal: 1}) == {"<key>": "int"}
+
+
+async def test_shapes_stay_short_however_much_an_answer_holds():
+    names = ["".join(n) for n in itertools.product("abcdefghijkl", repeat=4)]
+    began = time.monotonic()
+    assert len(api.describe([{name: 1} for name in names])) == 5
+    # Comparing each of these with all the others would take much longer.
+    assert time.monotonic() - began < 5
+    assert api.describe({"a" * 61: 1}) == {"<key>": "int"}
+
+    contact = FakeContact()
+    contact.broken = {"/accounts": FakeResponse(200, dict.fromkeys(names, 1))}
+    client = make_client(contact)
+    await client.async_get_account()
+    assert client.shapes["accounts"] == ["too long to show"]
 
 
 async def test_shapes_include_what_went_wrong():
@@ -312,6 +408,52 @@ def test_charge_too_small_to_tell_is_read_like_the_others():
     # Not if the others disagree with each other.
     others = charge("20", "20.00"), charge("0.2", "20.00", "Peak")
     assert "Night" not in read_rates(small, *others)
+
+
+def test_ids_that_could_lead_to_another_address_are_refused():
+    for good in ("111", 111, " 0000123456AB12F ", "A-1/2", "x" * 64):
+        assert models.identifier(good) == str(good).strip()
+    for bad in ("", ".", "..", "?", "a\nb", "a\0", "é", "9" * 65, True, 1.5, None, []):
+        assert models.identifier(bad) is None
+    assert models.identifier("<b>1") is models.identifier("1>") is None
+
+
+def test_numbers_too_big_to_be_real_are_unknown():
+    for value in (1e10, "-1e10", "1e308", 10**400, "inf", "nan", float("nan"), True):
+        assert models.number(value) is None
+    assert models.number("-12.5") == -12.5
+    assert models.number(9_999_999_999) == 9_999_999_999
+
+
+def test_text_is_one_line_without_hidden_characters():
+    assert models.text(" Peak\r\n\tRate\u00a0A ") == "Peak Rate A"
+    # An escape code, a mark that reverses text, and half of a cut-off emoji
+    assert models.text("Home\x1b\u202e\ud83c") == "Home"
+    assert models.text("Ōtara 🏠") == "Ōtara 🏠"
+    assert models.text("x" * 300) == "x" * 255
+    for empty in ("", " \n", "\u200b", "<>", None, 5):
+        assert models.text(empty) is None
+
+
+def test_text_cannot_hold_code_for_a_web_page():
+    assert models.text("Home<img src=x onerror=f()>") == "Homeimg src=x onerror=f()"
+
+
+def test_only_so_much_is_read_from_one_list():
+    many = [{"id": str(n)} for n in range(5000)]
+    assert len(models.parse_contracts("500", {"contracts": many})) == models.MAX_ITEMS
+
+    def premise(first):
+        return {
+            "services": [
+                {"contract": {"contractId": str(first + n)}} for n in range(100)
+            ]
+        }
+
+    plans = {}
+    premises = [premise(n * 100) for n in range(50)]
+    models.merge_plans(plans, {"premises": premises}, set())
+    assert len(plans) == models.MAX_ITEMS
 
 
 def test_dates_that_mean_none_are_unknown():

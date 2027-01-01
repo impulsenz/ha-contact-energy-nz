@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import date
+from itertools import islice
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -54,6 +55,9 @@ from .models import (
 )
 
 PARALLEL_UPDATES = 0
+
+# Most meter registers read for one service, which has a few at most.
+MAX_REGISTERS = 50
 
 type Value = str | float | date | None
 
@@ -134,12 +138,13 @@ def _devices(contract: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _registers(contract: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Return the billed meter registers by id."""
-    return {
-        f"{identifier(device.get('id'))}_{register_id}": register
+    found = (
+        (f"{identifier(device.get('id'))}_{register_id}", register)
         for device in _devices(contract)
         for register in items(device, "registers")
         if (register_id := identifier(register.get("id")))
-    }
+    )
+    return dict(islice(found, MAX_REGISTERS))
 
 
 def _next_reading(contract: dict[str, Any]) -> date | None:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import date
+import json
 import logging
 import math
 import re
@@ -31,8 +32,15 @@ APP_KEYS = (
 REQUEST_TIMEOUT = 30
 # Most requests sent at the same time.
 MAX_AT_ONCE = 4
-# Most different answers remembered for each endpoint.
+# The most that one answer can hold, which is far more than any real one. A broken or
+# hacked server could otherwise use up Home Assistant's memory or keep it busy.
+MAX_BYTES = 5 * 1024 * 1024
+MAX_VALUES = 100_000
+# Objects and lists inside each other.
+MAX_DEPTH = 50
+# Most different answers remembered for each endpoint, and the longest, as text.
 MAX_SHAPES = 6
+MAX_SHAPE_LENGTH = 50_000
 # Sign in again once a token is this old, in seconds.
 TOKEN_MAX_AGE = 25 * 60
 # An error on a token younger than this is not blamed on the token.
@@ -74,7 +82,7 @@ class ContactEnergyClient:
         self, session: aiohttp.ClientSession, email: str, password: str
     ) -> None:
         """Initialise; nothing is sent until the first request."""
-        self._http = session
+        self.session = session
         self._email = email
         self._password = password
         self._token: str | None = None
@@ -110,9 +118,9 @@ class ContactEnergyClient:
             self._token = None
             try:
                 await self._async_sign_in()
-            except Unreachable:
+            except (Unreachable, InvalidAuth):
                 raise
-            except CannotConnect:
+            except Exception:
                 # This could be how Contact treats a locked account, so slow down.
                 self._sign_in_wait = min(
                     max(self._sign_in_wait * 2, SIGN_IN_WAIT), SIGN_IN_MAX_WAIT
@@ -153,25 +161,27 @@ class ContactEnergyClient:
         """Send one request. Errors never include the URL, which holds ids."""
         try:
             async with self._slots, asyncio.timeout(REQUEST_TIMEOUT):
-                async with self._http.request(
+                async with self.session.request(
                     method, BASE_URL + path, allow_redirects=False, **kwargs
                 ) as response:
                     status = response.status
-                    data = None
-                    if status == 200:
-                        data = await response.json(content_type=None)
-        except (TimeoutError, aiohttp.ClientError, ValueError) as err:
+                    data = await _async_read(response) if status == 200 else None
+            shape = describe(data) if status == 200 else f"HTTP {status}"
+        # A RuntimeError means a closed session, or objects too deep inside each other.
+        except (TimeoutError, aiohttp.ClientError, ValueError, RuntimeError) as err:
             self._remember(name, type(err).__name__)
             not_sent = isinstance(err, aiohttp.ClientConnectorError)
             error = Unreachable if not_sent else CannotConnect
             raise error(f"{name}: {type(err).__name__}") from None
         _LOGGER.debug("%s returned HTTP %s", name, status)
-        self._remember(name, describe(data) if status == 200 else f"HTTP {status}")
+        self._remember(name, shape)
         return status, data
 
     def _remember(self, name: str, shape: Any) -> None:
         """Keep each kind of answer, as accounts on one login can differ."""
         seen = self.shapes.setdefault(name, [])
+        if len(str(shape)) > MAX_SHAPE_LENGTH:
+            shape = "too long to show"
         if shape not in seen and len(seen) < MAX_SHAPES:
             seen.append(shape)
 
@@ -303,26 +313,43 @@ class ContactEnergyClient:
         return data if isinstance(data, dict) else None
 
 
+async def _async_read(response: aiohttp.ClientResponse) -> Any:
+    """Read an answer a piece at a time, giving up if it can't be a real one."""
+    body = bytearray()
+    # These are counted once unpacked, as a tiny compressed answer can be huge.
+    async for piece in response.content.iter_chunked(64 * 1024):
+        body += piece
+        if len(body) > MAX_BYTES:
+            raise ValueError("The answer is too long")
+    # Each value after the first needs one of these before it.
+    if sum(body.count(mark) for mark in (b",", b"[", b"{")) > MAX_VALUES:
+        raise ValueError("The answer holds too many values")
+    # Ignores any text encoding that the server names, as some take very long to read.
+    return json.loads(body) if body.strip() else None
+
+
 _NUMERIC = re.compile(r"-?\d+(\.\d+)?")
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}.*|\d{1,2} [A-Za-z]{3} \d{4}")
-_FIELD_NAME = re.compile(r"[A-Za-z_]+[0-9]{0,2}")
+_FIELD_NAME = re.compile(r"[A-Za-z_]{1,60}[0-9]{0,2}")
 
 
-def describe(value: Any) -> Any:
+def describe(value: Any, depth: int = 0) -> Any:
     """Describe JSON by field name and type, leaving out every value."""
+    if depth > MAX_DEPTH:
+        raise ValueError("Too many objects inside each other")
     if isinstance(value, dict):
         return {
             # Any other key could itself be an account number, name or address.
-            (key if _FIELD_NAME.fullmatch(key) else "<key>"): describe(item)
+            (key if _FIELD_NAME.fullmatch(key) else "<key>"): describe(item, depth + 1)
             for key, item in value.items()
         }
     if isinstance(value, list):
         shapes: list[Any] = []
         for item in value:
-            shape = describe(item)
-            if shape not in shapes:
+            shape = describe(item, depth + 1)
+            if len(shapes) < 5 and shape not in shapes:
                 shapes.append(shape)
-        return shapes[:5]
+        return shapes
     if value is None:
         return "null"
     if isinstance(value, str):
