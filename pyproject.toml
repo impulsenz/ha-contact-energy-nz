@@ -1,0 +1,19 @@
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+force-sort-within-sections = true
+
+# scripts/probe.py loads these outside Home Assistant, on older Pythons too.
+[tool.ruff.per-file-target-version]
+"custom_components/contact_energy_nz/api.py" = "py312"
+"custom_components/contact_energy_nz/models.py" = "py312"
+"scripts/probe.py" = "py312"

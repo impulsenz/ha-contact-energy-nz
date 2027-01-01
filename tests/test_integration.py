@@ -1,0 +1,156 @@
+"""Tests inside a real Home Assistant with a real recorder."""
+
+from datetime import timedelta
+import json
+from unittest.mock import patch
+
+from homeassistant.components.recorder.statistics import statistics_during_period
+from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
+from homeassistant.helpers.recorder import get_instance
+from homeassistant.util import dt as dt_util
+import pytest
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.components.recorder.common import (
+    async_wait_recording_done,
+)
+
+from custom_components.contact_energy_nz.const import BACKFILL_DAYS, DOMAIN
+from custom_components.contact_energy_nz.diagnostics import (
+    async_get_config_entry_diagnostics,
+)
+
+from .fake import EMAIL, PASSWORD, FakeContact
+
+PACKAGE = "custom_components.contact_energy_nz"
+
+
+@pytest.fixture(autouse=True)
+def contact(recorder_mock, enable_custom_integrations):
+    fake = FakeContact()
+    with (
+        patch(f"{PACKAGE}.async_get_clientsession", return_value=fake),
+        patch(f"{PACKAGE}.config_flow.async_get_clientsession", return_value=fake),
+        patch(f"{PACKAGE}.coordinator.REQUEST_SPACING", 0),
+    ):
+        yield fake
+
+
+async def setup(hass):
+    entry = MockConfigEntry(
+        domain=DOMAIN, unique_id=EMAIL, data={"email": EMAIL, "password": PASSWORD}
+    )
+    entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    await async_wait_recording_done(hass)
+    return entry
+
+
+async def stored(hass, suffix):
+    stat_id = f"{DOMAIN}:111_{suffix}"
+    found = await get_instance(hass).async_add_executor_job(
+        statistics_during_period,
+        hass,
+        dt_util.utcnow() - timedelta(days=200),
+        None,
+        {stat_id},
+        "hour",
+        None,
+        {"state", "sum"},
+    )
+    return found.get(stat_id, [])
+
+
+def state(hass, key):
+    from homeassistant.helpers import entity_registry as er
+
+    for entity in er.async_get(hass).entities.values():
+        if entity.unique_id == key and (found := hass.states.get(entity.entity_id)):
+            return found.state
+    return None
+
+
+async def test_sensors_and_history(hass, contact):
+    entry = await setup(hass)
+    assert entry.state is ConfigEntryState.LOADED
+    assert float(state(hass, "500_balance")) == 12.34
+    assert state(hass, "500_payment_due_date") == "2026-12-04"
+    assert state(hass, "500_direct_debit") == "on"
+    assert state(hass, "111_plan") == "Example Plan"
+    assert state(hass, "111_next_meter_reading") == "2027-02-02"
+    assert state(hass, "111_latest_day") == contact.published_to.isoformat()
+    assert float(state(hass, "111_day_energy")) in (23, 24, 25)
+    assert float(state(hass, "222_month_energy")) == 50
+    assert state(hass, "222_day_energy") is None
+    assert state(hass, "333_plan") == "Broadband"
+
+    rows = await stored(hass, "consumption")
+    assert len(rows) >= (BACKFILL_DAYS - 2) * 24
+    assert rows[-1]["sum"] == pytest.approx(len(rows))
+    assert (await stored(hass, "cost"))[-1]["sum"] == pytest.approx(len(rows) * 0.25)
+    # No off-peak series for an account that never has any.
+    assert await stored(hass, "offpeak_consumption") == []
+
+
+async def test_second_update_adds_only_the_new_day(hass, contact):
+    entry = await setup(hass)
+    before = await stored(hass, "consumption")
+    contact.published_to += timedelta(days=1)
+    await entry.runtime_data.usage.async_refresh()
+    await async_wait_recording_done(hass)
+    after = await stored(hass, "consumption")
+    assert len(after) - len(before) in (23, 24, 25)
+    assert after[-1]["sum"] == pytest.approx(len(after))
+    totals = [row["sum"] for row in after]
+    assert totals == sorted(totals)
+
+
+async def test_one_failing_day_is_filled_in_later(hass, contact):
+    missing = contact.published_to - timedelta(days=1)
+    contact.failing_days = {missing}
+    entry = await setup(hass)
+    before = await stored(hass, "consumption")
+    contact.failing_days = set()
+    await entry.runtime_data.usage.async_refresh()
+    await async_wait_recording_done(hass)
+    after = await stored(hass, "consumption")
+    assert len(after) > len(before)
+    assert after[-1]["sum"] == pytest.approx(len(after))
+
+
+async def test_diagnostics_hold_no_values(hass):
+    entry = await setup(hass)
+    dumped = json.dumps(await async_get_config_entry_diagnostics(hass, entry))
+    assert "interactive_bill" in dumped
+    for secret in (EMAIL, PASSWORD, "Secret Person", "Example Street", "ICP-", "12.34"):
+        assert secret not in dumped
+
+
+async def test_config_flow(hass, contact):
+    flow = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        flow["flow_id"], {"email": EMAIL, "password": "wrong"}
+    )
+    assert result["errors"] == {"base": "invalid_auth"}
+    result = await hass.config_entries.flow.async_configure(
+        flow["flow_id"], {"email": EMAIL, "password": PASSWORD}
+    )
+    assert result["type"] == "create_entry"
+    assert result["data"] == {"email": EMAIL, "password": PASSWORD}
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+
+async def test_changed_password_asks_to_sign_in_again(hass, contact):
+    contact.password = "changed"
+    entry = await setup(hass)
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert contact.logins == 1
+    flow = hass.config_entries.flow.async_progress()[0]
+    result = await hass.config_entries.flow.async_configure(
+        flow["flow_id"], {"password": "changed"}
+    )
+    assert result["reason"] == "reauth_successful"
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert entry.state is ConfigEntryState.LOADED

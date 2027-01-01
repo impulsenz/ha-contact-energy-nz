@@ -1,0 +1,68 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Sign in to Contact Energy",
+        "description": "Use the email address and password you use on the Contact Energy website. They are saved on this Home Assistant and sent only to Contact Energy.",
+        "data": {
+          "email": "Email address",
+          "password": "Password"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Sign in again",
+        "description": "Contact Energy refused the saved password for {email}. Enter the current one.",
+        "data": {
+          "password": "Password"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Contact Energy refused that email address or password.",
+      "cannot_connect": "Could not get a usable answer from Contact Energy. Try again later.",
+      "no_account": "That login works, but has no Contact Energy account on it."
+    },
+    "abort": {
+      "already_configured": "That login is already set up.",
+      "reauth_successful": "You're signed in again."
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "direct_debit": { "name": "Direct debit" },
+      "smooth_pay": { "name": "SmoothPay" },
+      "prepay": { "name": "Prepay" },
+      "control_pay": { "name": "ControlPay" },
+      "refund_eligible": { "name": "Refund eligible" }
+    },
+    "sensor": {
+      "balance": { "name": "Balance" },
+      "prepay_debt": { "name": "Prepay debt" },
+      "maximum_refund": { "name": "Maximum refund" },
+      "amount_due": { "name": "Amount due" },
+      "amount_paid": { "name": "Amount paid" },
+      "discount": { "name": "Discount" },
+      "payment_due_date": { "name": "Payment due date" },
+      "next_bill_amount": { "name": "Next bill amount" },
+      "next_bill_date": { "name": "Next bill date" },
+      "payment_method": { "name": "Payment method" },
+      "billing_frequency": { "name": "Billing frequency" },
+      "correspondence": { "name": "Correspondence" },
+      "next_meter_reading": { "name": "Next meter reading" },
+      "previous_meter_reading": { "name": "Previous meter reading" },
+      "contract_status": { "name": "Contract status" },
+      "icp": { "name": "ICP number" },
+      "plan": { "name": "Plan" },
+      "latest_day": { "name": "Latest day with data" },
+      "day_energy": { "name": "Latest day usage" },
+      "day_cost": { "name": "Latest day cost" },
+      "day_offpeak_energy": { "name": "Latest day off-peak usage" },
+      "day_offpeak_cost": { "name": "Latest day off-peak cost" },
+      "day_free_energy": { "name": "Latest day free usage" },
+      "month_energy": { "name": "This month usage" },
+      "month_cost": { "name": "This month cost" },
+      "last_month_energy": { "name": "Last month usage" },
+      "last_month_cost": { "name": "Last month cost" }
+    }
+  }
+}

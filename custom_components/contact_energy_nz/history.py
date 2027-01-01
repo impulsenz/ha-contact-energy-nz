@@ -1,0 +1,116 @@
+"""Stores hourly usage as long-term statistics for the Energy dashboard.
+
+Contact publishes usage a day or more late. A normal sensor would record it at
+the time it arrived, so it is written to the hours it was actually used instead.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+from homeassistant.components.recorder import get_instance
+from homeassistant.components.recorder.models import (
+    StatisticData,
+    StatisticMeanType,
+    StatisticMetaData,
+)
+from homeassistant.components.recorder.statistics import (
+    async_add_external_statistics,
+    get_last_statistics,
+    statistics_during_period,
+)
+from homeassistant.const import UnitOfEnergy
+from homeassistant.core import HomeAssistant
+from homeassistant.util import slugify
+from homeassistant.util.unit_conversion import EnergyConverter
+
+from .const import DOMAIN
+from .models import Usage, running_totals
+
+# Usage field, statistic id suffix, name and whether it is money
+SERIES = (
+    ("energy", "consumption", "consumption", False),
+    ("cost", "cost", "cost", True),
+    ("offpeak_energy", "offpeak_consumption", "off-peak consumption", False),
+    ("offpeak_cost", "offpeak_cost", "off-peak cost", True),
+    ("free_energy", "free_consumption", "free consumption", False),
+)
+
+
+def statistic_id(contract_id: str, suffix: str) -> str:
+    """Return the id of one of a contract's statistics."""
+    return f"{DOMAIN}:{slugify(contract_id)}_{suffix}"
+
+
+async def async_last_hour(hass: HomeAssistant, contract_id: str) -> datetime | None:
+    """Return the newest hour stored for a contract."""
+    last = await _async_last(hass, statistic_id(contract_id, "consumption"))
+    return None if last is None else last[0]
+
+
+async def _async_last(
+    hass: HomeAssistant, stat_id: str
+) -> tuple[datetime, float] | None:
+    """Return the start and running total of a statistic's newest hour."""
+    found = await get_instance(hass).async_add_executor_job(
+        get_last_statistics, hass, 1, stat_id, True, {"sum"}
+    )
+    if not found.get(stat_id):
+        return None
+    row = found[stat_id][0]
+    return datetime.fromtimestamp(row["start"], UTC), row.get("sum") or 0.0
+
+
+async def async_store(
+    hass: HomeAssistant,
+    contract_id: str,
+    name: str,
+    window_start: datetime,
+    hours: dict[datetime, Usage],
+) -> None:
+    """Write hours on or after window_start, updating the totals that follow."""
+    for attribute, suffix, label, is_money in SERIES:
+        fresh = {
+            start: value
+            for start, usage in hours.items()
+            if (value := getattr(usage, attribute)) is not None
+        }
+        stat_id = statistic_id(contract_id, suffix)
+        last = await _async_last(hass, stat_id)
+        if not fresh or (last is None and not any(fresh.values())):
+            # Don't create, for example, an off-peak series on a flat-rate plan.
+            continue
+        found = await get_instance(hass).async_add_executor_job(
+            statistics_during_period,
+            hass,
+            window_start,
+            None,
+            {stat_id},
+            "hour",
+            None,
+            {"state", "sum"},
+        )
+        existing = [
+            (
+                datetime.fromtimestamp(row["start"], UTC),
+                row.get("state") or 0.0,
+                row.get("sum") or 0.0,
+            )
+            for row in found.get(stat_id, [])
+        ]
+        rows = running_totals(existing, fresh, last[1] if last else 0.0)
+        async_add_external_statistics(
+            hass,
+            StatisticMetaData(
+                mean_type=StatisticMeanType.NONE,
+                has_sum=True,
+                name=f"{name} {label}",
+                source=DOMAIN,
+                statistic_id=stat_id,
+                unit_class=None if is_money else EnergyConverter.UNIT_CLASS,
+                unit_of_measurement=(
+                    "NZD" if is_money else UnitOfEnergy.KILO_WATT_HOUR
+                ),
+            ),
+            [StatisticData(start=s, state=v, sum=t) for s, v, t in rows],
+        )
