@@ -166,7 +166,7 @@ ACCOUNT = {
                 ],
             },
             {"id": "222", "contractType": 2, "icp": "ICP-GAS", "status": "Active"},
-            {"id": "333", "contractType": 3, "product": {"name": "Broadband"}},
+            {"id": "333", "contractType": 4, "product": {"name": "Broadband"}},
         ],
     },
 }
