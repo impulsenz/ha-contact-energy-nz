@@ -41,7 +41,9 @@ def contract_device(coordinator: AccountCoordinator, contract: Contract) -> Devi
     same_kind = [
         c for c in coordinator.data.contracts.values() if c.kind == contract.kind
     ]
-    suffix = f" {contract.contract_id[-4:]}" if len(same_kind) > 1 else ""
+    suffix = (
+        f" {contract.contract_id.partition(':')[0][-4:]}" if len(same_kind) > 1 else ""
+    )
     plan = coordinator.data.plans.get(contract.contract_id)
     kind = contract.kind
     if kind == OTHER:

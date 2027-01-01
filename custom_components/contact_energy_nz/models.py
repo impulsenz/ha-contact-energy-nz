@@ -194,17 +194,31 @@ def items(data: Any, *path: str) -> list[dict[str, Any]]:
     return [i for i in found if isinstance(i, dict)] if isinstance(found, list) else []
 
 
-def merge_plans(plans: dict[str, Plan], response: dict[str, Any]) -> None:
-    """Add a plan response's details to plans, which is keyed by contract id."""
+def merge_plans(
+    plans: dict[str, Plan], response: dict[str, Any], energy_ids: set[str]
+) -> None:
+    """Add a plan response's details to plans, which is keyed by contract id.
+
+    Broadband bundled with energy has the same contract id as the energy, so it
+    gets a key of its own.
+    """
     for premise in items(response, "premises"):
         for service in items(premise, "services"):
             contract_id = identifier(lookup(service, "contract", "contractId"))
             if contract_id is None:
                 continue
             details = service.get("planDetails")
+            name = text(lookup(details, "externalPlanDescription"))
+            label = text(service.get("serviceDescription"))
+            if str(service.get("serviceType")).upper() == "BROADBAND":
+                # Contact's website shows this as the broadband plan's name.
+                name = text(service.get("consumptionRangeDescription")) or name
+                label = "broadband"
+                if contract_id in energy_ids:
+                    contract_id = f"{contract_id}:broadband"
             found = {
-                "name": text(lookup(details, "externalPlanDescription")),
-                "service": text(service.get("serviceDescription")),
+                "name": name,
+                "service": label,
                 "start": day(lookup(details, "benefitStartDate")),
                 "end": day(lookup(details, "benefitEndDate")),
                 "exit_fee": money(lookup(details, "earlyTerminationFeeAmount")),

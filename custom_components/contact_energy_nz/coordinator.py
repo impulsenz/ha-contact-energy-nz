@@ -22,6 +22,7 @@ from .const import (
     HISTORY_DAYS,
     MAX_FAILED_DAYS,
     MAX_FETCH_DAYS,
+    MAX_STALLED_UPDATES,
     NZ_TIME_ZONE,
     RANGE_DAYS,
     REFETCH_DAYS,
@@ -104,8 +105,11 @@ class AccountCoordinator(DataUpdateCoordinator[AccountData]):
                 data.accounts[account_id] = detail
                 for contract in parse_contracts(account_id, detail):
                     data.contracts[contract.contract_id] = contract
+                energy_ids = {
+                    c.contract_id for c in data.contracts.values() if c.kind != OTHER
+                }
                 for plans in await self.client.async_get_plans(account_id):
-                    merge_plans(data.plans, plans)
+                    merge_plans(data.plans, plans, energy_ids)
                     for contract_id in data.plans:
                         services.setdefault(contract_id, account_id)
                 await self._async_bill(account_id, data)
@@ -117,7 +121,9 @@ class AccountCoordinator(DataUpdateCoordinator[AccountData]):
                     )
             # Only ask about broadband where there is something besides energy.
             for account_id in dict.fromkeys(
-                c.account_id for c in data.contracts.values() if c.kind == OTHER
+                c.account_id
+                for c in data.contracts.values()
+                if c.kind == OTHER or c.details.get("broadband")
             ):
                 await self._async_broadband(account_id, data)
         except InvalidAuth as err:
@@ -199,6 +205,8 @@ class UsageCoordinator(DataUpdateCoordinator[dict[str, UsageData]]):
         )
         self.client = client
         self.account = account
+        # Updates in a row that found no older history, by contract id
+        self._stalled: dict[str, int] = {}
 
     async def _async_update_data(self) -> dict[str, UsageData]:
         previous = self.data or {}
@@ -333,7 +341,8 @@ class UsageCoordinator(DataUpdateCoordinator[dict[str, UsageData]]):
         """Extend the history back to where Contact's records start, once."""
         entry = self.config_entry
         done = entry.data.get(CONF_HISTORY_DONE, [])
-        if contract.contract_id in done:
+        stalled = self._stalled.get(contract.contract_id, 0)
+        if contract.contract_id in done or stalled >= MAX_STALLED_UPDATES:
             return
         await async_flush(self.hass)
         oldest = await async_first_hour(self.hass, contract.contract_id)
@@ -354,7 +363,9 @@ class UsageCoordinator(DataUpdateCoordinator[dict[str, UsageData]]):
         if hours:
             await self._async_save(contract, hours)
         if error is not None:
-            _LOGGER.debug("Older history will be continued later: %s", error)
+            _LOGGER.debug("Older history stopped early: %s", error)
+            # Contact may never answer for days before its records begin.
+            self._stalled[contract.contract_id] = 0 if hours else stalled + 1
             return
         self.hass.config_entries.async_update_entry(
             entry,

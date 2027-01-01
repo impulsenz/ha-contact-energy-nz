@@ -26,5 +26,7 @@ REFETCH_DAYS = 5
 MAX_FETCH_DAYS = 365
 # Consecutive failing days after which an update gives up.
 MAX_FAILED_DAYS = 3
+# Updates that get no further with older history before it is left until a restart.
+MAX_STALLED_UPDATES = 4
 # Pause between daily usage requests, in seconds.
 REQUEST_SPACING = 0.2

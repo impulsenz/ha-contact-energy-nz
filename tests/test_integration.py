@@ -20,7 +20,7 @@ from custom_components.contact_energy_nz.diagnostics import (
     async_get_config_entry_diagnostics,
 )
 
-from .fake import ACCOUNT, BILL, EMAIL, NZ, PASSWORD, FakeContact
+from .fake import ACCOUNT, BILL, EMAIL, NZ, PASSWORD, PLAN, FakeContact
 
 PACKAGE = "custom_components.contact_energy_nz"
 
@@ -309,3 +309,39 @@ async def test_broadband_history(hass, contact):
         {"state", "sum"},
     )
     assert [row["sum"] for row in found[stat_id]] == [100.5, 301.0]
+
+
+async def test_broadband_bundled_with_electricity(hass, contact):
+    energy, broadband = PLAN["premises"][0]["services"]
+    bundled = {
+        **broadband,
+        "serviceType": "BROADBAND",
+        "consumptionRangeDescription": "Example Fibre",
+        "contract": {"contractId": "111"},
+    }
+    contracts = ACCOUNT["accountDetail"]["contracts"][:1]
+    contact.account = {
+        **ACCOUNT,
+        "accountDetail": {**ACCOUNT["accountDetail"], "contracts": contracts},
+    }
+    plan = {"premises": [{"services": [{**energy, "serviceType": "ELEC"}, bundled]}]}
+    with patch("tests.fake.PLAN", plan):
+        await setup(hass)
+    assert state(hass, "111_plan") == "Example Plan"
+    assert state(hass, "111_monthly_price") is None
+    assert state(hass, "111:broadband_plan") == "Example Fibre"
+    assert float(state(hass, "111:broadband_monthly_price")) == 85
+    assert float(state(hass, "500_broadband_period")) == 50.5
+
+
+async def test_older_history_gives_up_if_it_never_gets_further(hass, contact):
+    contact.failing_before = contact.published_to - timedelta(days=88)
+    entry = await setup(hass)
+    for _ in range(4):
+        await entry.runtime_data.usage.async_refresh()
+    await async_wait_recording_done(hass)
+    contact.calls.clear()
+    await entry.runtime_data.usage.async_refresh()
+    asked = [params for _, path, params in contact.calls if path.endswith("/111")]
+    oldest = str(contact.failing_before)
+    assert all(p["from"] >= oldest for p in asked if p["interval"] == "hourly")
