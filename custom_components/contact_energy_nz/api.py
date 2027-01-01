@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from datetime import date
 import logging
+import math
 import re
 import time
 from typing import Any
@@ -28,12 +29,21 @@ APP_KEYS = (
 )
 
 REQUEST_TIMEOUT = 30
+# Most requests sent at the same time.
+MAX_AT_ONCE = 4
 # Most different answers remembered for each endpoint.
 MAX_SHAPES = 6
 # Sign in again once a token is this old, in seconds.
 TOKEN_MAX_AGE = 25 * 60
 # An error on a token younger than this is not blamed on the token.
 TOKEN_FRESH = 60
+# After a sign-in fails for an unclear reason, wait this long before sending the
+# password again, and twice as long each time after that, in seconds.
+SIGN_IN_WAIT = 5 * 60
+SIGN_IN_MAX_WAIT = 6 * 60 * 60
+
+LOCKED = 423
+TOO_MANY_REQUESTS = 429
 
 
 class ContactEnergyError(Exception):
@@ -42,6 +52,15 @@ class ContactEnergyError(Exception):
 
 class CannotConnect(ContactEnergyError):
     """Contact could not be reached, or gave an unusable answer."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        """Initialise, with the HTTP status if there was an answer."""
+        super().__init__(message)
+        self.status = status
+
+
+class Unreachable(CannotConnect):
+    """No connection was made, so nothing was sent."""
 
 
 class InvalidAuth(ContactEnergyError):
@@ -63,10 +82,18 @@ class ContactEnergyClient:
         self._business_partner: str | None = None
         self._app_key = APP_KEYS[0]
         self._refused = False
+        # Seconds to wait after an unclear sign-in failure, and when that is over
+        self._sign_in_wait = 0
+        self._sign_in_after = 0.0
         self._login_lock = asyncio.Lock()
+        self._slots = asyncio.Semaphore(MAX_AT_ONCE)
         # The different answers seen from each endpoint, as field names and types.
         # Never holds values, so it is safe to put in diagnostics.
         self.shapes: dict[str, list[Any]] = {}
+
+    def can_carry_on(self, email: str, password: str) -> bool:
+        """Whether a login that failed to set up can keep using this client."""
+        return not self._refused and (self._email, self._password) == (email, password)
 
     async def async_login(self, stale_token: str | None = None) -> None:
         """Sign in, unless another task has already replaced stale_token."""
@@ -76,8 +103,23 @@ class ContactEnergyClient:
             # Repeating a refused password could lock the customer's account.
             if self._refused:
                 raise InvalidAuth("The email address or password was refused")
+            if (wait := self._sign_in_after - time.monotonic()) > 0:
+                raise CannotConnect(
+                    f"The last sign-in failed; next try in {math.ceil(wait / 60)} min"
+                )
             self._token = None
-            await self._async_sign_in()
+            try:
+                await self._async_sign_in()
+            except Unreachable:
+                raise
+            except CannotConnect:
+                # This could be how Contact treats a locked account, so slow down.
+                self._sign_in_wait = min(
+                    max(self._sign_in_wait * 2, SIGN_IN_WAIT), SIGN_IN_MAX_WAIT
+                )
+                self._sign_in_after = time.monotonic() + self._sign_in_wait
+                raise
+            self._sign_in_wait = 0
 
     async def _async_sign_in(self) -> None:
         status, data = 0, None
@@ -94,12 +136,12 @@ class ContactEnergyClient:
             if status != 403:
                 self._app_key = key
                 break
-        if status == 401:
+        if status in (401, LOCKED):
             self._refused = True
             raise InvalidAuth("The email address or password was refused")
         token = data.get("token") if isinstance(data, dict) else None
         if status != 200 or not isinstance(token, str) or not token:
-            raise CannotConnect(f"Sign-in failed (HTTP {status})")
+            raise CannotConnect(f"Sign-in failed (HTTP {status})", status)
         self._token = token
         self._token_time = time.monotonic()
         partner = data.get("bp")
@@ -110,7 +152,7 @@ class ContactEnergyClient:
     ) -> tuple[int, Any]:
         """Send one request. Errors never include the URL, which holds ids."""
         try:
-            async with asyncio.timeout(REQUEST_TIMEOUT):
+            async with self._slots, asyncio.timeout(REQUEST_TIMEOUT):
                 async with self._http.request(
                     method, BASE_URL + path, allow_redirects=False, **kwargs
                 ) as response:
@@ -119,14 +161,19 @@ class ContactEnergyClient:
                     if status == 200:
                         data = await response.json(content_type=None)
         except (TimeoutError, aiohttp.ClientError, ValueError) as err:
-            raise CannotConnect(f"{name}: {type(err).__name__}") from None
+            self._remember(name, type(err).__name__)
+            not_sent = isinstance(err, aiohttp.ClientConnectorError)
+            error = Unreachable if not_sent else CannotConnect
+            raise error(f"{name}: {type(err).__name__}") from None
         _LOGGER.debug("%s returned HTTP %s", name, status)
-        # Accounts on one login can differ, so keep each kind of answer.
-        shape = describe(data) if status == 200 else f"HTTP {status}"
+        self._remember(name, describe(data) if status == 200 else f"HTTP {status}")
+        return status, data
+
+    def _remember(self, name: str, shape: Any) -> None:
+        """Keep each kind of answer, as accounts on one login can differ."""
         seen = self.shapes.setdefault(name, [])
         if shape not in seen and len(seen) < MAX_SHAPES:
             seen.append(shape)
-        return status, data
 
     async def _async_call(
         self, method: str, path: str, name: str, params: dict[str, str] | None = None
@@ -158,11 +205,15 @@ class ContactEnergyClient:
                 return None
             # Contact can answer an expired token with a 5xx rather than a 401.
             may_be_stale = status in (401, 403) or status >= 500
-            token_age = time.monotonic() - self._token_time
-            if attempt or not may_be_stale or token_age < TOKEN_FRESH:
+            # Another request may have replaced the token while this one waited.
+            is_fresh = (
+                token == self._token
+                and time.monotonic() - self._token_time < TOKEN_FRESH
+            )
+            if attempt or not may_be_stale or is_fresh:
                 break
             await self.async_login(stale_token=token)
-        raise CannotConnect(f"{name} failed (HTTP {status})")
+        raise CannotConnect(f"{name} failed (HTTP {status})", status)
 
     async def async_get_account(self, account_id: str | None = None) -> dict[str, Any]:
         """Return one account's details, and a summary of all of them."""
@@ -172,21 +223,26 @@ class ContactEnergyClient:
             raise CannotConnect("accounts: unexpected response")
         return data
 
-    async def async_get_plans(self, account_id: str) -> list[dict[str, Any]]:
-        """Return the plan responses available; an empty list if none are."""
-        plans = []
-        for path, name in (
-            ("/usage/v2/plan-details", "plan_details"),
-            ("/panel-plans/v2", "panel_plans"),
-        ):
+    async def async_get_plans(
+        self, account_id: str
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Return the plan responses available, and whether that is all of them."""
+        complete = True
+
+        async def read(path: str, name: str) -> Any:
+            nonlocal complete
             try:
-                data = await self._async_call("GET", path, name, {"ba": account_id})
+                return await self._async_call("GET", path, name, {"ba": account_id})
             except CannotConnect as err:
                 _LOGGER.debug("Plan details unavailable: %s", err)
-                continue
-            if isinstance(data, dict):
-                plans.append(data)
-        return plans
+                complete = False
+                return None
+
+        plans = await asyncio.gather(
+            read("/usage/v2/plan-details", "plan_details"),
+            read("/panel-plans/v2", "panel_plans"),
+        )
+        return [plan for plan in plans if isinstance(plan, dict)], complete
 
     async def async_get_usage(
         self, account_id: str, contract_id: str, interval: str, start: date, end: date
@@ -249,14 +305,14 @@ class ContactEnergyClient:
 
 _NUMERIC = re.compile(r"-?\d+(\.\d+)?")
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}.*|\d{1,2} [A-Za-z]{3} \d{4}")
-_FIELD_NAME = re.compile(r"[A-Za-z_][A-Za-z_ ]*[0-9]{0,2}")
+_FIELD_NAME = re.compile(r"[A-Za-z_]+[0-9]{0,2}")
 
 
 def describe(value: Any) -> Any:
     """Describe JSON by field name and type, leaving out every value."""
     if isinstance(value, dict):
         return {
-            # A key that isn't a plain name could itself be an account number.
+            # Any other key could itself be an account number, name or address.
             (key if _FIELD_NAME.fullmatch(key) else "<key>"): describe(item)
             for key, item in value.items()
         }

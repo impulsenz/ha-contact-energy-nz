@@ -2,14 +2,45 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
+
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
+from homeassistant.helpers.entity import Entity
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, MANUFACTURER
 from .coordinator import AccountCoordinator, ContactEnergyConfigEntry, UsageCoordinator
-from .models import OTHER, Contract, text
+from .models import BROADBAND, OTHER, Contract, text
+
+
+@callback
+def add_when_found(
+    entry: ContactEnergyConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+    find: Callable[[], Iterable[Entity]],
+) -> None:
+    """Add entities now, and any others once Contact has something for them.
+
+    Requests can fail while Home Assistant starts, and a first bill or another
+    service can turn up at any time.
+    """
+    known: set[str | None] = set()
+
+    @callback
+    def add_new() -> None:
+        new = []
+        for entity in find():
+            if entity.unique_id not in known:
+                known.add(entity.unique_id)
+                new.append(entity)
+        if new:
+            async_add_entities(new)
+
+    add_new()
+    entry.async_on_unload(entry.runtime_data.account.async_add_listener(add_new))
 
 
 @callback
@@ -62,15 +93,8 @@ def broadband_device(coordinator: AccountCoordinator, account_id: str) -> Device
 
     Contact gives broadband usage for the account, not for each connection.
     """
-    data = coordinator.data
-    for contract in data.contracts.values():
-        plan = data.plans.get(contract.contract_id)
-        if (
-            contract.kind == OTHER
-            and contract.account_id == account_id
-            and plan is not None
-            and plan.service == "broadband"
-        ):
+    for contract in coordinator.data.contracts.values():
+        if contract.kind == BROADBAND and contract.account_id == account_id:
             return contract_device(coordinator, contract)
     return account_device(account_id)
 

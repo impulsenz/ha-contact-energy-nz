@@ -1,5 +1,6 @@
 """A stand-in for Contact's API with made-up data."""
 
+import asyncio
 from datetime import date, datetime, timedelta
 import json
 from zoneinfo import ZoneInfo
@@ -10,14 +11,22 @@ PASSWORD = "not-a-real-password"
 
 
 class FakeResponse:
+    contact = None
+
     def __init__(self, status, data):
         self.status, self._data = status, data
 
     async def __aenter__(self):
+        if self.contact:
+            self.contact.open += 1
+            self.contact.most_open = max(self.contact.most_open, self.contact.open)
+        # Lets other requests start, as waiting for a real answer would.
+        await asyncio.sleep(0)
         return self
 
     async def __aexit__(self, *args):
-        return None
+        if self.contact:
+            self.contact.open -= 1
 
     async def json(self, content_type=None):
         return json.loads(json.dumps(self._data))
@@ -26,8 +35,13 @@ class FakeResponse:
 class FakeContact:
     """Acts as an aiohttp session."""
 
-    def __init__(self):
+    def __init__(self, email=EMAIL):
+        self.email = email
         self.password = PASSWORD
+        # A status to answer with, or an error to raise, by how the path starts
+        self.broken = {}
+        # How many requests are waiting for an answer now, and at the most
+        self.open = self.most_open = 0
         self.published_to = datetime.now(NZ).date() - timedelta(days=2)
         self.logins = 0
         self.valid_token = None
@@ -44,15 +58,29 @@ class FakeContact:
         # Whether a date range is answered in full or with only its first day
         self.ranges_work = True
         self.failing_before = None
+        # The newest day with a cost, if costs are published later than usage
+        self.costs_to = None
+        # The first of a run of days that all have broadband usage
+        self.broadband_from = None
 
-    def request(self, method, url, *, headers, params=None, json=None, **kwargs):
-        path = url.split(".net", 1)[1]
+    def request(self, method, url, **kwargs):
+        response = self._answer(method, url.split(".net", 1)[1], **kwargs)
+        response.contact = self
+        return response
+
+    def _answer(self, method, path, *, headers, params=None, json=None, **kwargs):
         self.calls.append((method, path, params))
         if headers["x-api-key"] in self.rejected_keys:
             return FakeResponse(403, {"message": "Forbidden"})
         if path == "/login/v2":
             self.logins += 1
-            if json != {"username": EMAIL, "password": self.password}:
+        for start, problem in self.broken.items():
+            if path.startswith(start):
+                if isinstance(problem, int):
+                    return FakeResponse(problem, {})
+                raise problem
+        if path == "/login/v2":
+            if json != {"username": self.email, "password": self.password}:
                 return FakeResponse(401, {})
             self.valid_token = f"token-{self.logins}"
             return FakeResponse(200, {"token": self.valid_token, "bp": "9990001"})
@@ -64,10 +92,12 @@ class FakeContact:
             return FakeResponse(200, self.account)
         if path == "/usage/v2/plan-details":
             return FakeResponse(200, PLAN)
+        if path == "/panel-plans/v2":
+            return FakeResponse(200, {"premises": []})
         if path.startswith("/usage/v2/"):
             return self._usage(path.rsplit("/", 1)[1], params)
         if path == "/devoli/v2/bbusage":
-            return FakeResponse(self.broadband_status, _broadband(params))
+            return FakeResponse(self.broadband_status, self._broadband(params))
         if path == "/interactive-bill":
             return FakeResponse(200, BILL)
         return FakeResponse(403, {})
@@ -84,7 +114,7 @@ class FakeContact:
                 [
                     _row(datetime(start.year, start.month, 1), 100),
                     _row(
-                        datetime.now().replace(
+                        datetime.now(NZ).replace(
                             day=1, hour=0, minute=0, second=0, microsecond=0
                         ),
                         50,
@@ -101,18 +131,25 @@ class FakeContact:
         for day in days if self.ranges_work else days[:1]:
             if self.history_from <= day <= self.published_to:
                 midnight = datetime(day.year, day.month, day.day)
-                rows += [_row(midnight + timedelta(hours=h), 1) for h in range(24)]
+                for hour in range(24):
+                    row = _row(midnight + timedelta(hours=hour), 1)
+                    if self.costs_to and day > self.costs_to:
+                        row["dollarValue"] = None
+                    rows.append(row)
         return FakeResponse(200, rows)
 
-
-def _broadband(params):
-    end = date.fromisoformat(params["end"])
-    gaps = {"monthly": (60, 30, 0), "daily": (2, 1, 0)}[params["range"]]
-    usage = [
-        {"rangeStart": str(end - timedelta(days=gap)), "totalGigabytes": size}
-        for gap, size in zip(gaps, (100.5, 200.5, 50.5), strict=True)
-    ]
-    return {"services": [{"usage": usage}]}
+    def _broadband(self, params):
+        start, end = (date.fromisoformat(params[key]) for key in ("start", "end"))
+        gaps = {"monthly": (60, 30, 0), "daily": (2, 1, 0)}[params["range"]]
+        used = dict(zip(gaps, (100.5, 200.5, 50.5), strict=True))
+        if self.broadband_from and params["range"] == "daily":
+            first = max(start, self.broadband_from)
+            used = dict.fromkeys(range((end - first).days + 1), 1)
+        usage = [
+            {"rangeStart": str(end - timedelta(days=gap)), "totalGigabytes": size}
+            for gap, size in used.items()
+        ]
+        return {"services": [{"usage": usage}]}
 
 
 def _row(start, value):

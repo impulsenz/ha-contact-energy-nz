@@ -6,6 +6,7 @@ the time it arrived, so it is written to the hours it was actually used instead.
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import UTC, date, datetime, time
 
 from homeassistant.components.recorder import get_instance
@@ -61,21 +62,41 @@ async def _async_last(
     return datetime.fromtimestamp(row["start"], UTC), row.get("sum") or 0.0
 
 
-async def async_flush(hass: HomeAssistant) -> None:
-    """Wait until statistics written earlier can be read back.
+async def async_complete_days(
+    hass: HomeAssistant, contract_id: str, since: date
+) -> set[date]:
+    """Return the days with nothing missing from a contract's stored history."""
+    usage, costs = [
+        await get_instance(hass).async_add_executor_job(
+            _rows_by_day, hass, statistic_id(contract_id, suffix), since
+        )
+        for suffix in ("consumption", "cost")
+    ]
+    # Contact can publish a day's cost later than its usage, or never give costs.
+    first_cost = min(costs, default=date.max)
+    return {
+        day
+        for day, hours in usage.items()
+        # The day that daylight saving starts has 23 hours.
+        if hours >= 23 and (day in costs or day < first_cost)
+    }
 
-    Waits for Home Assistant to finish starting, so never call it during setup.
-    """
-    await get_instance(hass).async_block_till_done()
+
+async def async_broadband_days(
+    hass: HomeAssistant, account_id: str, since: date
+) -> set[date]:
+    """Return the days with an account's broadband usage stored."""
+    return set(
+        await get_instance(hass).async_add_executor_job(
+            _rows_by_day, hass, statistic_id(account_id, "broadband"), since
+        )
+    )
 
 
-async def async_first_hour(hass: HomeAssistant, contract_id: str) -> datetime | None:
-    """Return the oldest stored hour for a contract."""
-    stat_id = statistic_id(contract_id, "consumption")
-    found = await get_instance(hass).async_add_executor_job(
-        statistics_during_period,
+def _rows_by_day(hass: HomeAssistant, stat_id: str, since: date) -> Counter[date]:
+    found = statistics_during_period(
         hass,
-        datetime.fromtimestamp(0, UTC),
+        datetime.combine(since, time(), NZ_TIME_ZONE).astimezone(UTC),
         None,
         {stat_id},
         # Days would start at midnight in Home Assistant's time zone, not Contact's.
@@ -83,8 +104,18 @@ async def async_first_hour(hass: HomeAssistant, contract_id: str) -> datetime | 
         None,
         {"state"},
     )
-    rows = found.get(stat_id)
-    return datetime.fromtimestamp(rows[0]["start"], UTC) if rows else None
+    return Counter(
+        datetime.fromtimestamp(row["start"], NZ_TIME_ZONE).date()
+        for row in found.get(stat_id, [])
+    )
+
+
+async def async_flush(hass: HomeAssistant) -> None:
+    """Wait until statistics written earlier can be read back.
+
+    Waits for Home Assistant to finish starting, so never call it during setup.
+    """
+    await get_instance(hass).async_block_till_done()
 
 
 async def async_store(
@@ -110,11 +141,6 @@ async def async_store(
             window_start,
             fresh,
         )
-
-
-async def async_has_broadband(hass: HomeAssistant, account_id: str) -> bool:
-    """Whether any broadband history is stored."""
-    return await _async_last(hass, statistic_id(account_id, "broadband")) is not None
 
 
 async def async_store_broadband(

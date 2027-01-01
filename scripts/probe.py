@@ -41,7 +41,14 @@ async def main():
         except api.ContactEnergyError as err:
             sys.exit(f"Could not sign in: {err}")
         for account_id in models.account_ids(first):
-            detail = (await client.async_get_account(account_id)).get("accountDetail")
+            detail = first.get("accountDetail")
+            if models.identifier(models.lookup(detail, "id")) != account_id:
+                try:
+                    answer = await client.async_get_account(account_id)
+                except api.ContactEnergyError as err:
+                    print(f"One account: {err}")
+                    continue
+                detail = answer.get("accountDetail")
             await client.async_get_plans(account_id)
             try:
                 await client.async_get_bill(account_id)
@@ -54,8 +61,10 @@ async def main():
                     )
                 except api.ContactEnergyError as err:
                     print(f"Broadband: {err}")
-            for contract in models.parse_contracts(account_id, detail or {}):
+            for contract in models.parse_contracts(account_id, detail):
                 print(f"\nContract type: {contract.kind}")
+                if not contract.is_energy:
+                    continue
                 for interval, start, end in (
                     ("hourly", today - timedelta(days=4), today - timedelta(days=4)),
                     ("daily", today - timedelta(days=10), today),

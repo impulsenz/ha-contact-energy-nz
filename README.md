@@ -18,7 +18,7 @@ You need Home Assistant 2026.11 or newer, which has the [Marketplace](https://ww
 
 Updates appear under **Settings → Updates**. Restart Home Assistant after installing one.
 
-Recent usage appears within a minute or so. Hourly history is then imported for the last 90 days, and after that back to 15 months, or as far as Contact has it. This runs in the background and can take from a few minutes to half an hour for each electricity service. If Home Assistant restarts first, it carries on afterwards.
+Recent usage appears within a minute or so. Older hourly history is then imported in the background, newest first, back to 15 months or as far as Contact has it. This can take from a few minutes to half an hour for each electricity service. If Home Assistant restarts first, it carries on from what is already saved. Days that fail are tried again later, so gaps fill in by themselves.
 
 ## Energy dashboard
 
@@ -58,10 +58,10 @@ Each service's total on the latest bill is shown too. Contact Mobile isn't inclu
 
 ## Limits
 
-- **It isn't live.** Contact publishes usage a day or more late. The integration checks every 6 hours. For live power you need a hardware monitor.
+- **It isn't live.** Contact publishes usage a day or more late. The integration checks every 6 hours, or sooner after a problem. For live power you need a hardware monitor.
 - **Gas, LPG and older electricity meters have monthly figures only.** They get a statistic with "monthly" in its name, which puts each month's total on the 1st.
 - **Usage costs exclude GST**, as they do on Contact's own graphs. They include the daily charge and levies, but not discounts or credits. Rates and bill totals include GST, except solar rates.
-- **Rates come from your latest bill**, so they lag a price change until the next bill. They're left out if the bill's figures don't add up clearly.
+- **Rates come from your latest bill**, so they lag a price change until the next bill. If the bill lists two prices for one charge, both are shown, one of them marked "(other price)". A charge is left out if its own figures don't add up clearly.
 - Your name, address and any medical or vulnerability flags on the account are never shown as sensors.
 - Off-peak and free figures are Contact's own `offpeakValue` and `unchargedValue` fields, whose exact meaning may vary by plan.
 
@@ -69,11 +69,12 @@ Each service's total on the latest bill is shown too. Contact Mobile isn't inclu
 
 - Your password is sent only to Contact Energy, over HTTPS. There is no other server and no tracking.
 - Contact has no app passwords or third-party sign-in, and its sessions are short, so Home Assistant has to keep your password. It is stored **unencrypted** in Home Assistant's own configuration, like other integrations' passwords. Anyone with access to your Home Assistant files or unencrypted backups could read it, so use a password you don't use elsewhere.
-- If Contact refuses the password, the integration stops and asks you to sign in again rather than retrying, to avoid locking your account.
+- If Contact refuses the password, the integration stops and asks you to sign in again rather than retrying, to avoid locking your account. After any other sign-in problem it waits 5 minutes before sending the password again, and longer each time after that, up to 6 hours.
+- If people in your home have separate logins for the same account, one login is enough. An account is only ever shown once.
 
 ## Help improve it
 
-Accounts and plans differ, and this has only been tried on a few. Gas, prepay and solar accounts especially need checking. To show what Contact returns for yours, open the integration's menu (⋮), choose **Download diagnostics** and attach the file to an [issue](https://github.com/impulsenz/ha-contact-energy-nz/issues). This integration's section has field names and types only, without your name, address, account numbers or usage. Home Assistant adds general details about your system, such as its version and installed custom integrations.
+Accounts and plans differ, and this has only been tried on one customer's login so far. Gas, prepay and solar accounts especially need checking. To show what Contact returns for yours, open the integration's menu (⋮), choose **Download diagnostics** and attach the file to an [issue](https://github.com/impulsenz/ha-contact-energy-nz/issues). This integration's section has field names and types only, without your name, address, account numbers or usage. Home Assistant adds general details about your system, such as its version and installed custom integrations.
 
 To check without Home Assistant, run `python scripts/probe.py` from a copy of this repository.
 

@@ -7,26 +7,31 @@ DOMAIN = "contact_energy_nz"
 MANUFACTURER = "Contact Energy"
 
 UPDATE_INTERVAL = timedelta(hours=6)
+# How soon to try again after a problem. Doubles each time, up to UPDATE_INTERVAL.
+RETRY_INTERVAL = timedelta(minutes=15)
 
 # Contact reports usage in New Zealand time, wherever Home Assistant runs.
 NZ_TIME_ZONE = ZoneInfo("Pacific/Auckland")
 
-# Days of hourly usage imported the first time.
-BACKFILL_DAYS = 90
-# How far back older history is then fetched: 15 months, as on Contact's website.
+# How far back history goes: 15 months, as on Contact's website.
 HISTORY_DAYS = 456
 # Days of hourly usage asked for in one request.
 RANGE_DAYS = 31
-# Config entry key listing the contracts whose older history is complete.
-CONF_HISTORY_DONE = "history_done"
-# Days before the newest stored hour that are fetched again, because Contact
-# publishes late and sometimes revises.
-REFETCH_DAYS = 5
-# Most days fetched in one update, after a long outage.
-MAX_FETCH_DAYS = 365
+# Days read again in every update, because Contact publishes late and sometimes
+# revises. Once a day, RANGE_DAYS are read again instead.
+RECENT_DAYS = 7
+BROADBAND_RECENT_DAYS = 10
+# Hours of older history to collect before saving them, about three months. Saving
+# rewrites every later total, so it isn't done after each request.
+SAVE_HOURS = 2200
 # Consecutive failing days after which an update gives up.
 MAX_FAILED_DAYS = 3
-# Updates that get no further with older history before it is left until a restart.
+# Updates that fill in nothing because of errors before trying only once a day.
 MAX_STALLED_UPDATES = 4
 # Pause between daily usage requests, in seconds.
 REQUEST_SPACING = 0.2
+
+# Config entry key listing the contracts with nothing older left to fetch.
+CONF_HISTORY_DONE = "history_done"
+# Config entry key listing the accounts this login shows.
+CONF_ACCOUNTS = "accounts"

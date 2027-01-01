@@ -1,6 +1,6 @@
 """Tests inside a real Home Assistant with a real recorder."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 from unittest.mock import patch
 
@@ -11,19 +11,25 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.recorder import get_instance
 from homeassistant.util import dt as dt_util
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_fire_time_changed,
+)
 from pytest_homeassistant_custom_component.components.recorder.common import (
     async_wait_recording_done,
 )
 
-from custom_components.contact_energy_nz.const import BACKFILL_DAYS, DOMAIN
+from custom_components.contact_energy_nz.const import DOMAIN
 from custom_components.contact_energy_nz.diagnostics import (
     async_get_config_entry_diagnostics,
 )
+from custom_components.contact_energy_nz.history import async_store_broadband
 
 from .fake import ACCOUNT, BILL, EMAIL, NZ, PASSWORD, PLAN, FakeContact
 
 PACKAGE = "custom_components.contact_energy_nz"
+SOON = timedelta(minutes=15)
+NORMAL = timedelta(hours=6)
 
 
 @pytest.fixture(autouse=True)
@@ -37,23 +43,49 @@ def contact(recorder_mock, enable_custom_integrations):
         yield fake
 
 
-async def setup(hass):
+def add_login(hass, email=EMAIL, **kwargs):
+    """Add a login without setting it up."""
+    defaults = {"title": "Contact Energy", "minor_version": 2}
     entry = MockConfigEntry(
-        domain=DOMAIN, unique_id=EMAIL, data={"email": EMAIL, "password": PASSWORD}
+        domain=DOMAIN,
+        unique_id=email,
+        data={"email": email, "password": PASSWORD},
+        **{**defaults, **kwargs},
     )
     entry.add_to_hass(hass)
-    await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done(wait_background_tasks=True)
-    await async_wait_recording_done(hass)
     return entry
 
 
-async def stored(hass, suffix):
-    stat_id = f"{DOMAIN}:111_{suffix}"
+async def finish(hass):
+    """Wait for everything that has started, and for its history to be stored."""
+    await hass.async_block_till_done(wait_background_tasks=True)
+    await async_wait_recording_done(hass)
+
+
+async def setup(hass, entry=None):
+    entry = entry or add_login(hass)
+    await hass.config_entries.async_setup(entry.entry_id)
+    await finish(hass)
+    return entry
+
+
+async def update_usage(hass, entry):
+    await entry.runtime_data.usage.async_refresh()
+    await finish(hass)
+
+
+async def let_pass(hass, time):
+    """Run whatever is due within some time."""
+    async_fire_time_changed(hass, dt_util.utcnow() + time + timedelta(minutes=1))
+    await finish(hass)
+
+
+async def stored(hass, suffix, owner="111"):
+    stat_id = f"{DOMAIN}:{owner}_{suffix}"
     found = await get_instance(hass).async_add_executor_job(
         statistics_during_period,
         hass,
-        dt_util.utcnow() - timedelta(days=500),
+        dt_util.utcnow() - timedelta(days=600),
         None,
         {stat_id},
         "hour",
@@ -71,6 +103,32 @@ def state(hass, key):
     return None
 
 
+def days_of(rows):
+    return [
+        dt_util.utc_from_timestamp(row["start"]).astimezone(NZ).date() for row in rows
+    ]
+
+
+def hourly_requests(contact):
+    """Return the first and last day of each request for hourly usage."""
+    return [
+        (params["from"], params["to"])
+        for _, _, params in contact.calls
+        if params and params.get("interval") == "hourly"
+    ]
+
+
+def account_with(contracts=None, more_accounts=()):
+    detail = ACCOUNT["accountDetail"]
+    if contracts is not None:
+        detail = {**detail, "contracts": contracts}
+    summary = [*ACCOUNT["accountsSummary"], *more_accounts]
+    return {**ACCOUNT, "accountDetail": detail, "accountsSummary": summary}
+
+
+ONLY_ELECTRICITY = ACCOUNT["accountDetail"]["contracts"][:1]
+
+
 async def test_sensors_and_history(hass, contact):
     entry = await setup(hass)
     assert entry.state is ConfigEntryState.LOADED
@@ -84,10 +142,11 @@ async def test_sensors_and_history(hass, contact):
     assert float(state(hass, "222_month_energy")) == 50
     assert state(hass, "222_day_energy") is None
     assert state(hass, "333_plan") == "Broadband"
+    # Starting up is quicker if requests don't wait for each other.
+    assert 1 < contact.most_open <= 4
 
     rows = await stored(hass, "consumption")
-    assert len(rows) >= (BACKFILL_DAYS - 2) * 24
-    assert rows[-1]["sum"] == pytest.approx(len(rows))
+    assert_continuous(rows, contact.history_from, contact.published_to)
     assert (await stored(hass, "cost"))[-1]["sum"] == pytest.approx(len(rows) * 0.25)
     # No off-peak series for an account that never has any.
     assert await stored(hass, "offpeak_consumption") == []
@@ -97,8 +156,7 @@ async def test_second_update_adds_only_the_new_day(hass, contact):
     entry = await setup(hass)
     before = await stored(hass, "consumption")
     contact.published_to += timedelta(days=1)
-    await entry.runtime_data.usage.async_refresh()
-    await async_wait_recording_done(hass)
+    await update_usage(hass, entry)
     after = await stored(hass, "consumption")
     assert len(after) - len(before) in (23, 24, 25)
     assert after[-1]["sum"] == pytest.approx(len(after))
@@ -106,17 +164,131 @@ async def test_second_update_adds_only_the_new_day(hass, contact):
     assert totals == sorted(totals)
 
 
-async def test_one_failing_day_is_filled_in_later(hass, contact):
-    missing = contact.published_to - timedelta(days=1)
-    contact.failing_days = {missing}
+@pytest.mark.parametrize("ranges_work", [True, False])
+@pytest.mark.parametrize(
+    ("failing", "wait"),
+    [
+        # The newest days are read again in every update anyway.
+        ((1,), NORMAL),
+        ((20, 50), SOON),
+        (range(20, 30), SOON),
+    ],
+)
+async def test_failing_days_are_filled_in_later(
+    hass, contact, ranges_work, failing, wait
+):
+    contact.ranges_work = ranges_work
+    contact.failing_days = {contact.published_to - timedelta(days=n) for n in failing}
     entry = await setup(hass)
-    before = await stored(hass, "consumption")
+    assert not contact.failing_days & set(days_of(await stored(hass, "consumption")))
+    assert entry.runtime_data.usage.update_interval == wait
+
     contact.failing_days = set()
-    await entry.runtime_data.usage.async_refresh()
+    await let_pass(hass, wait)
+    rows = await stored(hass, "consumption")
+    assert_continuous(rows, contact.history_from, contact.published_to)
+    assert entry.data["history_done"] == ["111"]
+    assert entry.runtime_data.usage.update_interval == NORMAL
+
+
+async def test_gaps_left_by_earlier_versions_are_filled(hass, contact):
+    """They could miss days and late costs, yet note that history was complete."""
+    missing = {contact.published_to - timedelta(days=n) for n in (20, 21, 50)}
+    contact.failing_days = missing
+    contact.costs_to = contact.published_to - timedelta(days=15)
+    entry = await setup(hass)
+    await hass.config_entries.async_unload(entry.entry_id)
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, "history_done": ["111"]}, minor_version=1
+    )
+    rows = await stored(hass, "consumption")
+    assert not missing & set(days_of(rows))
+    assert len(await stored(hass, "cost")) < len(rows)
+
+    contact.failing_days = set()
+    contact.costs_to = None
+    await setup(hass, entry)
+    rows = await stored(hass, "consumption")
+    assert_continuous(rows, contact.history_from, contact.published_to)
+    costs = await stored(hass, "cost")
+    assert len(costs) == len(rows)
+    assert costs[-1]["sum"] == pytest.approx(len(rows) * 0.25)
+
+
+async def test_late_costs_are_added(hass, contact):
+    contact.costs_to = contact.published_to - timedelta(days=12)
+    entry = await setup(hass)
+    assert days_of(await stored(hass, "cost"))[-1] == contact.costs_to
+
+    contact.costs_to = None
+    await update_usage(hass, entry)
+    costs = await stored(hass, "cost")
+    assert len(costs) == len(await stored(hass, "consumption"))
+    assert costs[-1]["sum"] == pytest.approx(len(costs) * 0.25)
+
+
+async def test_history_is_fetched_again_if_it_is_deleted(hass, contact):
+    contact.history_from = contact.published_to - timedelta(days=200)
+    entry = await setup(hass)
+    await update_usage(hass, entry)
+    get_instance(hass).async_clear_statistics(
+        [f"{DOMAIN}:111_consumption", f"{DOMAIN}:111_cost"]
+    )
     await async_wait_recording_done(hass)
-    after = await stored(hass, "consumption")
-    assert len(after) > len(before)
-    assert after[-1]["sum"] == pytest.approx(len(after))
+    assert not await stored(hass, "consumption")
+
+    await update_usage(hass, entry)
+    rows = await stored(hass, "consumption")
+    assert_continuous(rows, contact.history_from, contact.published_to)
+
+
+async def test_interrupted_import_carries_on(hass, contact):
+    contact.ranges_work = False
+    contact.history_from = contact.published_to - timedelta(days=200)
+    entry = add_login(hass)
+
+    def on_usage(contract, interval, day):
+        if day == contact.published_to - timedelta(days=120):
+            contact.on_usage = None
+            hass.async_create_task(hass.config_entries.async_unload(entry.entry_id))
+
+    contact.on_usage = on_usage
+    await setup(hass, entry)
+    assert entry.state is ConfigEntryState.NOT_LOADED
+    saved = {str(day) for day in days_of(await stored(hass, "consumption"))}
+    assert len(saved) > 60
+
+    contact.calls.clear()
+    await setup(hass, entry)
+    rows = await stored(hass, "consumption")
+    assert_continuous(rows, contact.history_from, contact.published_to)
+    # Besides the newest days, nothing that was saved is asked for again.
+    asked = {first for first, last in hourly_requests(contact) if first == last}
+    assert len(asked & saved) < 10
+
+
+async def test_closed_service_needs_few_requests(hass, contact):
+    contact.published_to -= timedelta(days=60)
+    entry = await setup(hass)
+    assert state(hass, "111_latest_day") == contact.published_to.isoformat()
+    contact.calls.clear()
+    await update_usage(hass, entry)
+    assert len(hourly_requests(contact)) < 10
+
+
+async def test_update_stops_if_contact_says_too_many_requests(hass, contact):
+    contact.broken = {"/usage/v2/111": 429}
+    await setup(hass)
+    assert len(hourly_requests(contact)) == 1
+
+
+async def test_history_grows_while_every_sensor_is_disabled(hass, contact):
+    await setup(hass, add_login(hass, pref_disable_new_entities=True))
+    assert state(hass, "111_latest_day") is None
+    contact.published_to += timedelta(days=1)
+    await let_pass(hass, NORMAL)
+    rows = await stored(hass, "consumption")
+    assert_continuous(rows, contact.history_from, contact.published_to)
 
 
 async def test_diagnostics_hold_no_values(hass):
@@ -125,6 +297,20 @@ async def test_diagnostics_hold_no_values(hass):
     assert "interactive_bill" in dumped
     for secret in (EMAIL, PASSWORD, "Secret Person", "Example Street", "ICP-", "12.34"):
         assert secret not in dumped
+
+
+async def test_diagnostics_after_setup_failed(hass, contact):
+    entry = add_login(hass)
+    found = await async_get_config_entry_diagnostics(hass, entry)
+    assert found["state"] == "not_loaded"
+
+    contact.broken = {"/accounts": 502}
+    await setup(hass, entry)
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    found = await async_get_config_entry_diagnostics(hass, entry)
+    assert json.dumps(found)
+    assert found["state"] == "setup_retry"
+    assert found["responses"]["accounts"] == ["HTTP 502"]
 
 
 async def test_config_flow(hass, contact):
@@ -139,8 +325,77 @@ async def test_config_flow(hass, contact):
         flow["flow_id"], {"email": EMAIL, "password": PASSWORD}
     )
     assert result["type"] == "create_entry"
+    assert result["title"] == "Contact Energy"
     assert result["data"] == {"email": EMAIL, "password": PASSWORD}
-    await hass.async_block_till_done(wait_background_tasks=True)
+    await finish(hass)
+
+
+async def test_account_on_two_logins_is_shown_once(hass, contact, caplog):
+    first = await setup(hass)
+    contact.email = "other@example.invalid"
+    second = await setup(hass, add_login(hass, contact.email))
+    assert second.state is ConfigEntryState.LOADED
+    registry = er.async_get(hass)
+    assert er.async_entries_for_config_entry(registry, first.entry_id)
+    assert not er.async_entries_for_config_entry(registry, second.entry_id)
+    assert "unique ID" not in caplog.text
+
+    await hass.config_entries.async_remove(first.entry_id)
+    await let_pass(hass, NORMAL)
+    assert float(state(hass, "500_balance")) == 12.34
+    assert float(state(hass, "111_month_energy")) == 50
+
+
+async def test_login_that_adds_no_accounts_is_refused(hass, contact):
+    await setup(hass)
+    contact.email = "other@example.invalid"
+    flow = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        flow["flow_id"], {"email": contact.email, "password": PASSWORD}
+    )
+    assert result["reason"] == "accounts_shown"
+
+
+async def test_email_address_stays_out_of_the_log(hass, contact, caplog):
+    """Home Assistant logs titles, which used to be the email address."""
+    contact.password = "changed"
+    entry = await setup(hass, add_login(hass, title=EMAIL, minor_version=1))
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert entry.title == "Contact Energy"
+    assert "could not authenticate" in caplog.text
+    assert EMAIL not in caplog.text
+
+
+async def test_titles_from_earlier_versions(hass, contact):
+    titles = []
+    for email, title in (
+        (EMAIL, "My own title"),
+        ("a@example.invalid", "a@example.invalid"),
+        ("b@example.invalid", "b@example.invalid"),
+    ):
+        entry = add_login(hass, email, title=title, minor_version=1)
+        await setup(hass, entry)
+        titles.append(entry.title)
+    assert titles == ["My own title", "Contact Energy", "Contact Energy 2"]
+
+
+async def test_setup_retries_do_not_resend_the_password(hass, contact):
+    contact.broken = {"/login": 503}
+    entry = await setup(hass)
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    for _ in range(3):
+        await let_pass(hass, SOON)
+        assert entry.state is ConfigEntryState.SETUP_RETRY
+        assert "next try in 5 min" in entry.reason
+    assert contact.logins == 1
+
+    contact.broken = {}
+    entry.runtime_data.client._sign_in_after = 0
+    await let_pass(hass, SOON)
+    assert entry.state is ConfigEntryState.LOADED
+    assert contact.logins == 2
 
 
 async def test_changed_password_asks_to_sign_in_again(hass, contact):
@@ -177,8 +432,9 @@ async def test_values_show_before_the_import_finishes(hass, contact):
     seen = {}
 
     def on_usage(contract, interval, day):
-        oldest = contact.published_to - timedelta(days=BACKFILL_DAYS - 2)
-        if interval == "hourly" and day == oldest:
+        # Look when older history is first asked for.
+        older = day < contact.published_to - timedelta(days=7)
+        if interval == "hourly" and older and not seen:
             for key in ("111_latest_day", "111_day_energy", "111_month_energy"):
                 seen[key] = state(hass, key)
 
@@ -216,10 +472,82 @@ async def test_bill_plan_and_meter_details(hass, contact):
     assert float(state(hass, "111_rate_levy")) == pytest.approx(0.115)
 
 
+@pytest.mark.parametrize(("status", "wait"), [(404, NORMAL), (502, SOON)])
+async def test_bill_that_was_missing_appears(hass, contact, status, wait):
+    """A new customer has no bill yet, which isn't an error."""
+    contact.broken = {"/interactive-bill": status}
+    entry = await setup(hass)
+    assert state(hass, "500_bill_charges") is None
+    assert state(hass, "111_rate_peak") is None
+    assert entry.runtime_data.account.update_interval == wait
+
+    contact.broken = {}
+    await let_pass(hass, wait)
+    assert float(state(hass, "500_bill_charges")) == 210.5
+    assert float(state(hass, "111_rate_peak")) == pytest.approx(0.23)
+    assert entry.runtime_data.account.update_interval == NORMAL
+
+
+async def test_services_that_were_missing_appear(hass, contact):
+    contact.account = account_with(more_accounts=[{"id": "600"}])
+    contact.second_account_status = 502
+    contact.broken = {"/devoli": 502, "/usage/v2/plan-details": 502}
+    await setup(hass)
+    for key in ("777_month_energy", "500_broadband_period", "444_monthly_price"):
+        assert state(hass, key) is None
+
+    contact.broken = {}
+    contact.second_account_status = 200
+    await let_pass(hass, SOON)
+    assert float(state(hass, "777_month_energy")) == 50
+    assert float(state(hass, "500_broadband_period")) == 50.5
+    assert float(state(hass, "444_monthly_price")) == 85
+
+
+async def test_parts_that_fail_keep_their_last_values(hass, contact):
+    entry = await setup(hass)
+    contact.broken = {
+        path: 502 for path in ("/devoli", "/interactive-bill", "/usage/v2/plan-details")
+    }
+    await entry.runtime_data.account.async_refresh()
+    assert entry.runtime_data.account.update_interval == SOON
+    assert state(hass, "111_plan") == "Example Plan"
+    assert state(hass, "111_plan_end") == "2027-06-30"
+    assert float(state(hass, "111_rate_peak")) == pytest.approx(0.23)
+    assert float(state(hass, "500_broadband_period")) == 50.5
+
+
+async def test_months_stay_if_only_hours_fail(hass, contact):
+    contact.account = account_with(ONLY_ELECTRICITY)
+    entry = await setup(hass)
+    contact.failing_before = contact.published_to + timedelta(days=30)
+    await update_usage(hass, entry)
+    assert float(state(hass, "111_month_energy")) == 50
+    assert state(hass, "111_latest_day") == contact.published_to.isoformat()
+    assert entry.runtime_data.usage.update_interval == SOON
+
+
+async def test_failed_updates_are_tried_again_sooner(hass, contact):
+    entry = await setup(hass)
+    account = entry.runtime_data.account
+    assert account.update_interval == NORMAL
+    contact.broken = {"/accounts": 502}
+    waits = []
+    for _ in range(7):
+        await account.async_refresh()
+        waits.append(account.update_interval / timedelta(minutes=1))
+    assert waits == [15, 30, 60, 120, 240, 360, 360]
+    assert state(hass, "500_balance") == "unavailable"
+
+    contact.broken = {}
+    await let_pass(hass, NORMAL)
+    assert float(state(hass, "500_balance")) == 12.34
+    assert account.update_interval == NORMAL
+
+
 @pytest.mark.parametrize("status", [200, 404, 502])
 async def test_unusual_or_failing_second_account(hass, contact, caplog, status):
-    summary = [*ACCOUNT["accountsSummary"], {"id": "600"}]
-    contact.account = {**ACCOUNT, "accountsSummary": summary}
+    contact.account = account_with(more_accounts=[{"id": "600"}])
     contact.second_account_status = status
     entry = await setup(hass)
     assert entry.state is ConfigEntryState.LOADED
@@ -252,7 +580,7 @@ async def test_no_broadband_sensors_without_data(hass, contact):
 
 def assert_continuous(rows, first_day, last_day):
     starts = [row["start"] for row in rows]
-    days = [dt_util.utc_from_timestamp(s).astimezone(NZ).date() for s in starts]
+    days = days_of(rows)
     assert (days[0], days[-1]) == (first_day, last_day)
     # The made-up data has no second 2 am when daylight saving ends.
     gaps = [b - a for a, b in zip(starts, starts[1:], strict=False)]
@@ -270,12 +598,11 @@ async def test_older_history_is_added_once(hass, contact, ranges_work):
     assert_continuous(rows, contact.history_from, contact.published_to)
     assert entry.data["history_done"] == ["111"]
     if ranges_work:
-        assert len(contact.calls) < 40
+        assert len(contact.calls) < 70
 
     contact.calls.clear()
-    await entry.runtime_data.usage.async_refresh()
-    await async_wait_recording_done(hass)
-    assert len(contact.calls) < 10
+    await update_usage(hass, entry)
+    assert len(contact.calls) < 15
     assert len(await stored(hass, "consumption")) == len(rows)
 
 
@@ -288,8 +615,7 @@ async def test_older_history_carries_on_after_a_failure(hass, contact):
     assert_continuous(partial, contact.failing_before, contact.published_to)
 
     contact.failing_before = None
-    await entry.runtime_data.usage.async_refresh()
-    await async_wait_recording_done(hass)
+    await update_usage(hass, entry)
     complete = await stored(hass, "consumption")
     assert_continuous(complete, contact.history_from, contact.published_to)
     assert entry.data["history_done"] == ["111"]
@@ -297,18 +623,19 @@ async def test_older_history_carries_on_after_a_failure(hass, contact):
 
 async def test_broadband_history(hass, contact):
     await setup(hass)
-    stat_id = f"{DOMAIN}:500_broadband"
-    found = await get_instance(hass).async_add_executor_job(
-        statistics_during_period,
-        hass,
-        dt_util.utcnow() - timedelta(days=30),
-        None,
-        {stat_id},
-        "hour",
-        None,
-        {"state", "sum"},
-    )
-    assert [row["sum"] for row in found[stat_id]] == [100.5, 301.0]
+    rows = await stored(hass, "broadband", "500")
+    assert [row["sum"] for row in rows] == [100.5, 301.0]
+
+
+async def test_broadband_history_has_no_gap_after_an_outage(hass, contact):
+    today = datetime.now(NZ).date()
+    await async_store_broadband(hass, "500", {today - timedelta(days=60): 1.0})
+    await async_wait_recording_done(hass)
+    contact.broadband_from = today - timedelta(days=90)
+    await setup(hass)
+    rows = await stored(hass, "broadband", "500")
+    assert days_of(rows) == [today - timedelta(days=n) for n in range(60, 0, -1)]
+    assert rows[-1]["sum"] == 60
 
 
 async def test_broadband_bundled_with_electricity(hass, contact):
@@ -319,11 +646,7 @@ async def test_broadband_bundled_with_electricity(hass, contact):
         "consumptionRangeDescription": "Example Fibre",
         "contract": {"contractId": "111"},
     }
-    contracts = ACCOUNT["accountDetail"]["contracts"][:1]
-    contact.account = {
-        **ACCOUNT,
-        "accountDetail": {**ACCOUNT["accountDetail"], "contracts": contracts},
-    }
+    contact.account = account_with(ONLY_ELECTRICITY)
     plan = {"premises": [{"services": [{**energy, "serviceType": "ELEC"}, bundled]}]}
     with patch("tests.fake.PLAN", plan):
         await setup(hass)
@@ -352,13 +675,12 @@ async def test_older_history_gives_up_if_it_never_gets_further(hass, contact):
     contact.failing_before = contact.published_to - timedelta(days=88)
     entry = await setup(hass)
     for _ in range(4):
-        await entry.runtime_data.usage.async_refresh()
-    await async_wait_recording_done(hass)
+        await update_usage(hass, entry)
     contact.calls.clear()
-    await entry.runtime_data.usage.async_refresh()
-    asked = [params for _, path, params in contact.calls if path.endswith("/111")]
+    await update_usage(hass, entry)
     oldest = str(contact.failing_before)
-    assert all(p["from"] >= oldest for p in asked if p["interval"] == "hourly")
+    assert all(first >= oldest for first, _ in hourly_requests(contact))
+    assert entry.runtime_data.usage.update_interval == NORMAL
 
 
 async def test_every_service_contact_offers(hass, contact):
@@ -399,7 +721,7 @@ async def test_every_service_contact_offers(hass, contact):
         entry = await setup(hass)
     assert entry.state is ConfigEntryState.LOADED
     # None of these have hourly figures, so none are asked for.
-    assert not [p for _, _, p in contact.calls if p and p.get("interval") == "hourly"]
+    assert not hourly_requests(contact)
     for contract in ("111", "222", "333"):
         assert float(state(hass, f"{contract}_month_energy")) == 50
         assert state(hass, f"{contract}_day_energy") is None
@@ -411,18 +733,7 @@ async def test_every_service_contact_offers(hass, contact):
     assert float(state(hass, "500_bill_service_natural_gas")) == 45.1
     assert float(state(hass, "500_bill_service_solar")) == -10
 
-    stat_id = f"{DOMAIN}:222_monthly_consumption"
-    found = await get_instance(hass).async_add_executor_job(
-        statistics_during_period,
-        hass,
-        dt_util.utcnow() - timedelta(days=600),
-        None,
-        {stat_id},
-        "hour",
-        None,
-        {"sum"},
-    )
-    assert found[stat_id][-1]["sum"] == 150
+    assert (await stored(hass, "monthly_consumption", "222"))[-1]["sum"] == 150
 
 
 async def test_meter_registers_with_the_same_name(hass, contact):
@@ -440,10 +751,7 @@ async def test_meter_registers_with_the_same_name(hass, contact):
             }
         ],
     }
-    contact.account = {
-        **ACCOUNT,
-        "accountDetail": {**ACCOUNT["accountDetail"], "contracts": [contract]},
-    }
+    contact.account = account_with([contract])
     await setup(hass)
     registry = er.async_get(hass)
     for number, reading in (("001", 1000), ("002", 2000)):

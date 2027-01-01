@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import date
 from typing import Any
@@ -18,7 +18,7 @@ from homeassistant.const import (
     UnitOfInformation,
     UnitOfTime,
 )
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
@@ -29,11 +29,11 @@ from .coordinator import AccountCoordinator, ContactEnergyConfigEntry, UsageCoor
 from .entity import (
     ContactEnergyEntity,
     account_device,
+    add_when_found,
     broadband_device,
     contract_device,
 )
 from .models import (
-    OTHER,
     SERVICES,
     AccountData,
     Bill,
@@ -375,13 +375,7 @@ def _named_details(
     registers = _registers(contract.details)
     return [
         *(
-            _charge(
-                contract,
-                charge,
-                "rates",
-                "rate",
-                f"NZD/{bill.units.get(charge, 'kWh')}",
-            )
+            _charge(contract, charge, "rates", "rate", f"NZD/{bill.unit(charge)}")
             for charge in bill.rates.get(contract_id, {})
         ),
         *(
@@ -390,7 +384,7 @@ def _named_details(
                 charge,
                 "export_rates",
                 "export_rate",
-                f"NZD/{bill.units.get(charge, 'kWh')}",
+                f"NZD/{bill.unit(charge)}",
             )
             for charge in bill.export_rates.get(contract_id, {})
         ),
@@ -459,80 +453,44 @@ async def async_setup_entry(
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Add sensors for the fields this login actually has."""
-    account = entry.runtime_data.account
-    usage = entry.runtime_data.usage
-    entities: list[SensorEntity] = [
-        AccountSensor(account, account_id, description)
-        for account_id, detail in account.data.accounts.items()
-        for description in ACCOUNT_SENSORS
-        if has_path(detail, *description.path)
-    ]
-    entities.extend(
-        DetailSensor(account, account_id, account_device(account_id), description)
-        for account_id in account.data.accounts
-        for description in ACCOUNT_DETAILS
-        if description.value(account.data, account_id) is not None
+    runtime = entry.runtime_data
+    add_when_found(
+        entry, async_add_entities, lambda: _sensors(runtime.account, runtime.usage)
     )
-    entities.extend(
-        DetailSensor(
-            account, account_id, broadband_device(account, account_id), description
-        )
-        for account_id in account.data.accounts
-        for description in BROADBAND_DETAILS
-        if description.value(account.data, account_id) is not None
-    )
-    for contract in account.data.contracts.values():
-        entities.extend(
-            DetailSensor(
-                account,
-                contract.contract_id,
-                contract_device(account, contract),
-                description,
-            )
-            for description in PLAN_DETAILS
-            if description.value(account.data, contract.contract_id) is not None
-        )
-        entities.append(PlanSensor(account, contract))
-        entities.extend(
-            ContractSensor(account, contract, description)
-            for description in CONTRACT_SENSORS
-            if description.exists(contract.details)
-        )
-        if contract.kind != OTHER:
-            entities.extend(
-                UsageSensor(usage, contract, description)
-                for description in USAGE_SENSORS
-                if contract.hourly or not description.hourly_only
-            )
-    async_add_entities(entities)
 
-    known: set[tuple[str, str]] = set()
 
-    @callback
-    def add_named_details() -> None:
-        """Add charges and registers, including any that appear on later bills."""
-        new = []
-        for contract in account.data.contracts.values():
-            if contract.account_id not in account.device_ids:
-                # A new account needs a reload, which registers its device.
-                continue
-            for description in _named_details(account.data, contract):
-                if (found := (contract.contract_id, description.key)) in known:
-                    continue
-                known.add(found)
-                new.append(
-                    DetailSensor(
-                        account,
-                        contract.contract_id,
-                        contract_device(account, contract),
-                        description,
-                    )
-                )
-        if new:
-            async_add_entities(new)
+def _sensors(
+    account: AccountCoordinator, usage: UsageCoordinator
+) -> Iterator[SensorEntity]:
+    """Describe a sensor for everything Contact has given so far."""
+    data = account.data
+    for account_id, detail in data.accounts.items():
+        for field in ACCOUNT_SENSORS:
+            if has_path(detail, *field.path):
+                yield AccountSensor(account, account_id, field)
+        for device, details in (
+            (account_device(account_id), ACCOUNT_DETAILS),
+            (broadband_device(account, account_id), BROADBAND_DETAILS),
+        ):
+            for figure in details:
+                if figure.value(data, account_id) is not None:
+                    yield DetailSensor(account, account_id, device, figure)
 
-    add_named_details()
-    entry.async_on_unload(account.async_add_listener(add_named_details))
+    for contract in data.contracts.values():
+        contract_id, device = contract.contract_id, contract_device(account, contract)
+        yield PlanSensor(account, contract)
+        for figure in PLAN_DETAILS:
+            if figure.value(data, contract_id) is not None:
+                yield DetailSensor(account, contract_id, device, figure)
+        for figure in _named_details(data, contract):
+            yield DetailSensor(account, contract_id, device, figure)
+        for fact in CONTRACT_SENSORS:
+            if fact.exists(contract.details):
+                yield ContractSensor(account, contract, fact)
+        if contract.is_energy:
+            for period in USAGE_SENSORS:
+                if contract.hourly or not period.hourly_only:
+                    yield UsageSensor(usage, contract, period)
 
 
 class AccountSensor(ContactEnergyEntity[AccountCoordinator], SensorEntity):

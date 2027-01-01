@@ -8,7 +8,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .coordinator import AccountCoordinator, ContactEnergyConfigEntry
-from .entity import ContactEnergyEntity, account_device
+from .entity import ContactEnergyEntity, account_device, add_when_found
 from .models import has_path, lookup
 
 PARALLEL_UPDATES = 0
@@ -30,11 +30,15 @@ async def async_setup_entry(
 ) -> None:
     """Add a sensor for each flag the account has."""
     coordinator = entry.runtime_data.account
-    async_add_entities(
-        AccountFlag(coordinator, account_id, key, path)
-        for account_id, detail in coordinator.data.accounts.items()
-        for key, path in FLAGS.items()
-        if has_path(detail, *path)
+    add_when_found(
+        entry,
+        async_add_entities,
+        lambda: (
+            AccountFlag(coordinator, account_id, key, path)
+            for account_id, detail in coordinator.data.accounts.items()
+            for key, path in FLAGS.items()
+            if has_path(detail, *path)
+        ),
     )
 
 

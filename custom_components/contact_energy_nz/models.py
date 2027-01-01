@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import UTC, date, datetime, tzinfo
 import math
 from typing import Any
@@ -10,7 +10,10 @@ from typing import Any
 ELECTRICITY = "electricity"
 GAS = "gas"
 LPG = "LPG"
+BROADBAND = "broadband"
 OTHER = "other"
+# Added to a charge's name for the first price, when a bill lists two
+OTHER_PRICE = " (other price)"
 
 
 @dataclass(frozen=True)
@@ -21,6 +24,11 @@ class Contract:
     account_id: str
     kind: str
     details: dict[str, Any] = field(repr=False)
+
+    @property
+    def is_energy(self) -> bool:
+        """Whether Contact has usage in kWh for it."""
+        return self.kind in (ELECTRICITY, GAS, LPG)
 
     @property
     def hourly(self) -> bool:
@@ -39,6 +47,12 @@ class Plan:
     end: date | None = None
     exit_fee: float | None = None
     monthly_price: float | None = None
+
+    def fill_from(self, other: Plan) -> None:
+        """Take whatever isn't known here from another plan."""
+        for item in fields(self):
+            if getattr(self, item.name) is None:
+                setattr(self, item.name, getattr(other, item.name))
 
 
 @dataclass
@@ -59,6 +73,10 @@ class Bill:
     services: dict[str, float] = field(default_factory=dict)
     # What each rate is per, by charge description
     units: dict[str, str] = field(default_factory=dict)
+
+    def unit(self, charge: str) -> str:
+        """Return what a charge's rate is per."""
+        return self.units.get(charge.removesuffix(OTHER_PRICE), "kWh")
 
 
 @dataclass
@@ -146,19 +164,29 @@ def text(value: Any) -> str | None:
 
 def day(value: Any) -> date | None:
     """Read a date in any of the formats Contact uses."""
-    if not isinstance(value, str):
-        return None
+    found = _read_date(value.strip()) if isinstance(value, str) else None
+    return found if found and _is_real(found) else None
+
+
+def _read_date(value: str) -> date | None:
     for date_format in ("%d %b %Y", "%Y%m%d"):
         try:
-            return datetime.strptime(value.strip(), date_format).date()
+            return datetime.strptime(value, date_format).date()
         except ValueError:
             continue
     try:
-        result = date.fromisoformat(value.strip()[:10])
+        return date.fromisoformat(value[:10])
     except ValueError:
         return None
-    # Contact writes "no end date" as the year 9999.
-    return result if result.year < 9999 else None
+
+
+def _is_real(moment: date) -> bool:
+    """Whether a date isn't a stand-in for having none.
+
+    Contact writes "no end date" as the year 9999. Years 1 and 1900 are other
+    common stand-ins, and changing the time zone fails in years 1 and 9999.
+    """
+    return 1990 <= moment.year < 9999
 
 
 def identifier(value: Any) -> str | None:
@@ -181,21 +209,32 @@ def parse_contracts(account_id: str, detail: dict[str, Any]) -> list[Contract]:
     for item in items(detail, "contracts"):
         contract_id = identifier(item.get("id")) or identifier(item.get("contractId"))
         if contract_id:
-            contracts.append(
-                Contract(contract_id, account_id, _contract_kind(item), item)
-            )
+            contract = Contract(contract_id, account_id, _contract_kind(item), item)
+            contracts.append(contract)
+            if contract.is_energy and item.get("broadband"):
+                contracts.append(
+                    Contract(_bundled_id(contract_id), account_id, BROADBAND, {})
+                )
     return contracts
+
+
+def _bundled_id(contract_id: str) -> str:
+    """Return the key for broadband that shares its contract with energy."""
+    return f"{contract_id}:broadband"
 
 
 def _contract_kind(item: dict[str, Any]) -> str:
     code = item.get("contractType")
     if code is not None:
-        return {"1": ELECTRICITY, "2": GAS, "3": LPG}.get(str(code), OTHER)
+        kinds = {"1": ELECTRICITY, "2": GAS, "3": LPG, "4": BROADBAND}
+        return kinds.get(str(code), OTHER)
     label = str(item.get("type") or "").lower()
     if "lpg" in label:
         return LPG
     if "gas" in label:
         return GAS
+    if "broadband" in label:
+        return BROADBAND
     # Only electricity and gas connections have an ICP number.
     if item.get("icp") or label in ("energy", "electricity"):
         return ELECTRICITY
@@ -224,12 +263,13 @@ def merge_plans(
             details = service.get("planDetails")
             name = text(lookup(details, "externalPlanDescription"))
             label = text(service.get("serviceDescription"))
-            if str(service.get("serviceType")).upper() == "BROADBAND":
+            kinds = (service.get("serviceType"), label)
+            if BROADBAND in [str(kind).lower() for kind in kinds]:
                 # Contact's website shows this as the broadband plan's name.
                 name = text(service.get("consumptionRangeDescription")) or name
-                label = "broadband"
+                label = BROADBAND
                 if contract_id in energy_ids:
-                    contract_id = f"{contract_id}:broadband"
+                    contract_id = _bundled_id(contract_id)
             found = {
                 "name": name,
                 "service": label,
@@ -266,6 +306,8 @@ def _local_day(value: Any, time_zone: tzinfo) -> date | None:
         moment = datetime.fromisoformat(value)
     except (TypeError, ValueError):
         return day(value)
+    if not _is_real(moment):
+        return None
     return moment.astimezone(time_zone).date() if moment.tzinfo else moment.date()
 
 
@@ -344,35 +386,54 @@ def _unit_prices(
     """Return prices by contract id and description, with GST added unless it is 1.
 
     The bill doesn't say plainly how its prices are expressed, so that is worked
-    out from the charges, whose amounts are dollars excluding GST. If it can't
-    be, the prices are left out rather than guessed.
+    out from each charge's amount, which is in dollars excluding GST. A charge that
+    doesn't add up is left out rather than guessed at. One whose figures can't tell
+    is read the same way as the rest in its currency, if they agree.
     """
-    scales: dict[str, set[float | None]] = {}
-    for charge in charges:
-        price = number(charge.get("Price"))
-        amount = number(charge.get("AmountExclGST"))
-        used = number(charge.get(quantity))
-        # Small amounts are rounded too coarsely to tell the options apart.
-        if not price or not used or amount is None or abs(amount) < 0.5:
-            continue
-        # Solar credits can be negative.
-        ratio = abs(amount / used / price)
-        match = next((s for s in _PRICE_SCALES if abs(ratio / s - 1) < 0.03), None)
-        scales.setdefault(str(charge.get("CurrencyType")), set()).add(match)
+    scales = [_price_scale(charge, quantity) for charge in charges]
+    proven: dict[str, set[float]] = {}
+    for charge, scale in zip(charges, scales, strict=True):
+        if scale:
+            proven.setdefault(str(charge.get("CurrencyType")), set()).add(scale)
 
-    prices: dict[str, dict[str, float]] = {}
-    for charge in charges:
+    listed: dict[tuple[str, str], list[float]] = {}
+    for charge, scale in zip(charges, scales, strict=True):
+        if scale is None:
+            others = proven.get(str(charge.get("CurrencyType")), set())
+            scale = next(iter(others)) if len(others) == 1 else 0
         price = number(charge.get("Price"))
         contract_id = identifier(charge.get("Contract"))
         description = text(charge.get("Description"))
-        found = scales.get(str(charge.get("CurrencyType")), set())
-        scale = next(iter(found)) if len(found) == 1 else None
-        if price is None or scale is None or not contract_id or not description:
+        if price is None or not scale or not contract_id or not description:
             continue
-        prices.setdefault(contract_id.lstrip("0"), {})[description] = round(
-            abs(price) * scale * gst, 5
+        found = listed.setdefault((contract_id.lstrip("0"), description), [])
+        if (value := round(abs(price) * scale * gst, 5)) not in found:
+            found.append(value)
+
+    prices: dict[str, dict[str, float]] = {}
+    for (contract_id, description), found in listed.items():
+        # A price that changed during the period is listed once for each price.
+        names = (description, description + OTHER_PRICE)
+        prices.setdefault(contract_id, {}).update(
+            zip(names, reversed(found), strict=False)
         )
     return prices
+
+
+def _price_scale(charge: dict[str, Any], quantity: str) -> float | None:
+    """Return what turns a charge's price into dollars excluding GST.
+
+    None if its figures are missing or too small to tell, 0 if they don't add up.
+    """
+    price = number(charge.get("Price"))
+    amount = number(charge.get("AmountExclGST"))
+    used = number(charge.get(quantity))
+    # Small amounts are rounded too coarsely to tell the options apart.
+    if not price or not used or amount is None or abs(amount) < 0.5:
+        return None
+    # Solar credits can be negative.
+    ratio = abs(amount / used / price)
+    return next((s for s in _PRICE_SCALES if abs(ratio / s - 1) < 0.03), 0)
 
 
 def parse_usage(row: dict[str, Any]) -> tuple[datetime, Usage] | None:
@@ -385,7 +446,7 @@ def parse_usage(row: dict[str, Any]) -> tuple[datetime, Usage] | None:
         start = datetime.fromisoformat(row["date"])
     except (KeyError, TypeError, ValueError):
         return None
-    if start.tzinfo is None:
+    if start.tzinfo is None or not _is_real(start):
         return None
     return start, Usage(
         energy=energy,

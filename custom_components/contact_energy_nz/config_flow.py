@@ -8,6 +8,7 @@ from typing import Any
 
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
     TextSelector,
@@ -17,7 +18,8 @@ from homeassistant.helpers.selector import (
 import voluptuous as vol
 
 from .api import CannotConnect, ContactEnergyClient, InvalidAuth
-from .const import DOMAIN
+from .const import DOMAIN, MANUFACTURER
+from .coordinator import accounts_shown
 from .models import account_ids
 
 _LOGGER = logging.getLogger(__name__)
@@ -36,24 +38,41 @@ USER_SCHEMA = vol.Schema(
 PASSWORD_SCHEMA = vol.Schema({vol.Required(CONF_PASSWORD): _PASSWORD})
 
 
+def new_title(hass: HomeAssistant) -> str:
+    """Return a title for a login.
+
+    Home Assistant writes titles to its log, so it isn't the email address.
+    """
+    taken = {entry.title for entry in hass.config_entries.async_entries(DOMAIN)}
+    title, number = MANUFACTURER, 1
+    while title in taken:
+        number += 1
+        title = f"{MANUFACTURER} {number}"
+    return title
+
+
 class ContactEnergyConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle setup and signing in again."""
 
     VERSION = 1
+    MINOR_VERSION = 2
 
-    async def _async_check(self, email: str, password: str) -> dict[str, str]:
-        """Try the login and return form errors."""
+    async def _async_check(
+        self, email: str, password: str
+    ) -> tuple[list[str], dict[str, str]]:
+        """Try the login, and return its accounts and any form errors."""
         client = ContactEnergyClient(
             async_get_clientsession(self.hass), email, password
         )
         try:
             response = await client.async_get_account()
         except InvalidAuth:
-            return {"base": "invalid_auth"}
+            return [], {"base": "invalid_auth"}
         except CannotConnect as err:
             _LOGGER.debug("Setup could not connect: %s", err)
-            return {"base": "cannot_connect"}
-        return {} if account_ids(response) else {"base": "no_account"}
+            return [], {"base": "cannot_connect"}
+        accounts = account_ids(response)
+        return accounts, {} if accounts else {"base": "no_account"}
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -64,10 +83,12 @@ class ContactEnergyConfigFlow(ConfigFlow, domain=DOMAIN):
             email = user_input[CONF_EMAIL].strip()
             await self.async_set_unique_id(email.lower())
             self._abort_if_unique_id_configured()
-            errors = await self._async_check(email, user_input[CONF_PASSWORD])
+            accounts, errors = await self._async_check(email, user_input[CONF_PASSWORD])
+            if accounts and accounts_shown(self.hass).issuperset(accounts):
+                return self.async_abort(reason="accounts_shown")
             if not errors:
                 return self.async_create_entry(
-                    title=email,
+                    title=new_title(self.hass),
                     data={
                         CONF_EMAIL: email,
                         CONF_PASSWORD: user_input[CONF_PASSWORD],
@@ -94,7 +115,7 @@ class ContactEnergyConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         entry = self._get_reauth_entry()
         if user_input is not None:
-            errors = await self._async_check(
+            _, errors = await self._async_check(
                 entry.data[CONF_EMAIL], user_input[CONF_PASSWORD]
             )
             if not errors:

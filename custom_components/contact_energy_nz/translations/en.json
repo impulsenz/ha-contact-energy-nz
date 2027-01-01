@@ -24,6 +24,7 @@
     },
     "abort": {
       "already_configured": "That login is already set up.",
+      "accounts_shown": "Every account on that login is already shown by another login.",
       "reauth_successful": "You're signed in again."
     }
   },
