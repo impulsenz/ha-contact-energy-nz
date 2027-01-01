@@ -142,7 +142,7 @@ ACCOUNT = {
         ],
         "isDirectDebit": True,
         "accountBalance": {"currentBalance": "12.34"},
-        "invoice": {"amountDue": 356.06, "paymentDueDate": "04 Dec 2026"},
+        "invoice": {"amountDue": 150.0, "paymentDueDate": "04 Dec 2026"},
         "nextBill": {"date": "19 Jan 2027"},
         "contracts": [
             {
@@ -220,9 +220,9 @@ SECOND_ACCOUNT = {
 BILL = {
     "CustomerName": "Secret Person",
     "TotalCurrentCharges": "210.50",
-    "PrintDate": "2026-12-23T00:00:00",
-    "StartBillingPeriod": "2026-11-23",
-    "EndBillingPeriod": "2026-12-22",
+    "PrintDate": "2026-12-01T00:00:00",
+    "StartBillingPeriod": "2026-11-01",
+    "EndBillingPeriod": "2026-11-30",
     "VariableCharges": [
         _charge("Peak", "20.000", Consumption="500", AmountExclGST="100.00"),
         _charge("Night", "10.000"),

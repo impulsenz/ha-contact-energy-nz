@@ -195,7 +195,7 @@ async def test_bill_plan_and_meter_details(hass, contact):
     assert float(state(hass, "111_rate_night")) == pytest.approx(0.115)
     assert float(state(hass, "111_daily_charge_daily")) == pytest.approx(1.15)
     assert float(state(hass, "500_bill_charges")) == 210.5
-    assert state(hass, "500_bill_period_end") == "2026-12-22"
+    assert state(hass, "500_bill_period_end") == "2026-11-30"
     assert float(state(hass, "500_last_payment_amount")) == 1120.5
     assert state(hass, "111_plan_end") == "2027-06-30"
     assert float(state(hass, "111_exit_fee")) == 150

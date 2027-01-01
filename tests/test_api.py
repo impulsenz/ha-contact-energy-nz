@@ -124,7 +124,7 @@ def test_rates_that_do_not_add_up_are_left_out():
 
 def test_open_ended_dates_are_unknown():
     assert models.day("9999-12-31") is None
-    assert models.day("2026-12-23T10:00:00Z") == date(2026, 12, 23)
+    assert models.day("2026-12-01T10:00:00Z") == date(2026, 12, 1)
 
 
 def test_rates_keep_the_unit_on_the_bill():
