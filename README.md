@@ -7,12 +7,16 @@ Shows your Contact Energy (New Zealand) usage, costs and billing details in Home
 
 ## Install
 
-You need [HACS](https://hacs.xyz) and Home Assistant 2026.8 or newer.
+You need Home Assistant 2026.11 or newer, which has the [Marketplace](https://www.home-assistant.io/integrations/marketplace) built in, and a free GitHub account.
 
-1. In HACS, open the menu (⋮) and choose **Custom repositories**.
-2. Add `https://github.com/impulsenz/ha-contact-energy-nz` with the type **Integration**.
-3. Download **Contact Energy NZ**, then restart Home Assistant.
-4. Go to **Settings → Devices & services → Add integration**, choose **Contact Energy NZ** and sign in with your Contact Energy email address and password.
+1. Go to **Settings → Marketplace**. The first time, read and accept the warning about community content.
+2. Select **Add from link** at the top right.
+3. Enter `https://github.com/impulsenz/ha-contact-energy-nz` and select **Add**. If you're asked for a type, choose the one for integrations.
+4. If you're asked to connect GitHub, select **Continue**, open the link, sign in to GitHub and enter the code shown. Home Assistant needs this for any repository added from a link, and never sees your GitHub password.
+5. Open **Contact Energy NZ** and select **Install**, then **Install** again. If Home Assistant says a restart is needed, restart it.
+6. If setup doesn't open by itself, go to **Settings → Devices & services → Add integration** and choose **Contact Energy NZ**. Sign in with your Contact Energy email address and password.
+
+Updates appear under **Settings → Updates**. Restart Home Assistant after installing one.
 
 Recent usage appears within a minute or so. Hourly history is then imported for the last 90 days, and after that back to 15 months, or as far as Contact has it. This runs in the background and can take from a few minutes to half an hour for each electricity service. If Home Assistant restarts first, it carries on afterwards.
 
