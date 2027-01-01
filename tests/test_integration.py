@@ -1,5 +1,6 @@
 """Tests inside a real Home Assistant with a real recorder."""
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from functools import partial
 import json
@@ -85,6 +86,26 @@ async def let_pass(hass, time):
     """Run whatever is due within some time."""
     async_fire_time_changed(hass, dt_util.utcnow() + time + timedelta(minutes=1))
     await finish(hass)
+
+
+@contextmanager
+def watch_saving():
+    """Give a list of the statistics that may not be stored yet."""
+    unsaved = []
+
+    def save(hass, metadata, rows):
+        unsaved.append(metadata["statistic_id"])
+        async_add_external_statistics(hass, metadata, rows)
+
+    async def flush(hass):
+        await async_flush(hass)
+        unsaved.clear()
+
+    with (
+        patch(f"{PACKAGE}.history.async_add_external_statistics", save),
+        patch(f"{PACKAGE}.coordinator.async_flush", flush),
+    ):
+        yield unsaved
 
 
 async def stored(hass, suffix, owner="111"):
@@ -298,7 +319,8 @@ async def test_interrupted_save_loses_nothing(hass, contact):
     with patch(f"{PACKAGE}.history.async_add_external_statistics", save):
         entry = await setup(hass)
     assert len(older) == 2
-    await update_usage(hass, entry)
+    assert entry.runtime_data.usage.update_interval == SOON
+    await let_pass(hass, SOON)
     rows = await stored(hass, "consumption")
     assert_continuous(rows, contact.history_from, contact.published_to)
     assert_costs(await stored(hass, "cost"), 0.25, len(rows))
@@ -306,27 +328,15 @@ async def test_interrupted_save_loses_nothing(hass, contact):
 
 async def test_history_is_noted_as_complete_only_once_saved(hass, contact):
     """That outlasts a crash, so anything lost after it would never be asked for."""
-    unsaved, when_noted = [], []
+    when_noted = []
     set_done = UsageCoordinator._set_done
-
-    def save(hass, metadata, rows):
-        unsaved.append(metadata["statistic_id"])
-        async_add_external_statistics(hass, metadata, rows)
-
-    async def flush(hass):
-        await async_flush(hass)
-        unsaved.clear()
 
     def note(self, contract_id, done):
         if done:
             when_noted.append(list(unsaved))
         set_done(self, contract_id, done)
 
-    with (
-        patch(f"{PACKAGE}.history.async_add_external_statistics", save),
-        patch(f"{PACKAGE}.coordinator.async_flush", flush),
-        patch.object(UsageCoordinator, "_set_done", note),
-    ):
+    with watch_saving() as unsaved, patch.object(UsageCoordinator, "_set_done", note):
         entry = await setup(hass)
     assert entry.data["history_done"] == ["111"]
     assert when_noted == [[]]
@@ -468,6 +478,20 @@ async def test_past_costs_follow_the_gst_setting_when_contact_is_down(hass, cont
     assert_costs(await stored(hass, "monthly_cost"), 23, 1)
     months = await stored(hass, "monthly_cost", "222")
     assert [row["state"] for row in months] == [28.75, 14.375]
+
+
+async def test_converted_costs_are_saved_before_they_are_read_again(hass, contact):
+    """Otherwise, any that are read half way through could be converted twice."""
+    entry = await setup(hass)
+    when_asked = []
+    contact.on_usage = lambda *_: when_asked.append(list(unsaved))
+    with watch_saving() as unsaved:
+        await choose_gst(hass, entry, True)
+        await finish(hass)
+    assert when_asked[0] == []
+    assert await name_of(hass, "monthly_cost", "222") == (
+        "Contact Energy 222 monthly cost incl. GST"
+    )
 
 
 async def test_gst_setting_changed_just_before_a_restart(hass, contact):

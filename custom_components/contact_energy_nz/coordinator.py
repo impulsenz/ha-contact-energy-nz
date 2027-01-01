@@ -111,6 +111,10 @@ class _Coordinator[DataT](DataUpdateCoordinator[DataT]):
         except CannotConnect as err:
             self._problem = True
             raise UpdateFailed(str(err)) from err
+        except Exception:
+            # Home Assistant's database may have been unavailable, for example.
+            self._problem = True
+            raise
         finally:
             # Try again soon, then less and less often if the problem lasts.
             self._problems = self._problems + 1 if self._problem else 0
@@ -366,6 +370,8 @@ class UsageCoordinator(_Coordinator[dict[str, UsageData]]):
             for contract in self._contracts():
                 await self._async_store(contract, {})
                 await self._async_store(contract, {}, monthly=True)
+            # Costs that are read again before this is saved could be converted twice.
+            await async_flush(self.hass)
 
         previous = self.data or {}
         result: dict[str, UsageData] = {}

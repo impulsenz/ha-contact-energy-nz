@@ -28,7 +28,7 @@ Go to **Settings → Dashboards → Energy → Add consumption**. Pick the stati
 
 Costs leave GST out at first, as Contact's own usage graphs do. To add it, go to **Settings → Devices & services → Contact Energy NZ**, select **Configure** (the cog) beside your login and turn on **Include GST in usage costs**.
 
-Costs already in your history are converted too, and you can change it back at any time. The names of the cost statistics and sensors say whether GST is included. Entity IDs stay the same so that your dashboards keep working, which means they can still end in `excl_gst`.
+Costs already in your history are converted too, except for services that are no longer on your account. You can turn it off again at any time. Do that before going back to version 0.3.2 or older, which would mix costs with and without GST. The names of the cost statistics and sensors say whether GST is included. Entity IDs stay the same so that your dashboards keep working, which means they can still end in `excl_gst`.
 
 ## Graphs of past usage
 
