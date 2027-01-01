@@ -73,6 +73,8 @@ class AccountCoordinator(DataUpdateCoordinator[AccountData]):
             update_interval=UPDATE_INTERVAL,
         )
         self.client = client
+        # Device registry ids by account id, filled in during setup.
+        self.device_ids: dict[str, str] = {}
 
     async def _async_update_data(self) -> AccountData:
         try:

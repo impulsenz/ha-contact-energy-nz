@@ -50,9 +50,7 @@ class AccountFlag(ContactEnergyEntity[AccountCoordinator], BinarySensorEntity):
         path: tuple[str, ...],
     ) -> None:
         """Initialise."""
-        super().__init__(
-            coordinator, account_id, key, account_device(coordinator, account_id)
-        )
+        super().__init__(coordinator, account_id, key, account_device(account_id))
         self._account_id = account_id
         self._path = path
 

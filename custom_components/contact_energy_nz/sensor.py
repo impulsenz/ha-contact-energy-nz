@@ -255,7 +255,7 @@ class AccountSensor(ContactEnergyEntity[AccountCoordinator], SensorEntity):
             coordinator,
             account_id,
             description.key,
-            account_device(coordinator, account_id),
+            account_device(account_id),
         )
         self.entity_description = description
         self._account_id = account_id

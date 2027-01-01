@@ -7,7 +7,7 @@ Shows your Contact Energy (New Zealand) usage, costs and billing details in Home
 
 ## Install
 
-You need [HACS](https://hacs.xyz) and Home Assistant 2026.1 or newer.
+You need [HACS](https://hacs.xyz) and Home Assistant 2026.8 or newer.
 
 1. In HACS, open the menu (⋮) and choose **Custom repositories**.
 2. Add `https://github.com/impulsenz/ha-contact-energy-nz` with the type **Integration**.

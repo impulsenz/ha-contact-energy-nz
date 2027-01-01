@@ -13,6 +13,7 @@ from .coordinator import (
     ContactEnergyRuntime,
     UsageCoordinator,
 )
+from .entity import register_account_devices
 
 PLATFORMS = [Platform.BINARY_SENSOR, Platform.SENSOR]
 
@@ -26,6 +27,7 @@ async def async_setup_entry(
     )
     account = AccountCoordinator(hass, entry, client)
     await account.async_config_entry_first_refresh()
+    register_account_devices(hass, entry, account)
     usage = UsageCoordinator(hass, entry, client, account)
     entry.runtime_data = ContactEnergyRuntime(client, account, usage)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)

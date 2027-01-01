@@ -2,23 +2,38 @@
 
 from __future__ import annotations
 
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, MANUFACTURER
-from .coordinator import AccountCoordinator, UsageCoordinator
+from .coordinator import AccountCoordinator, ContactEnergyConfigEntry, UsageCoordinator
 from .models import Contract, text
 
 
-def account_device(coordinator: AccountCoordinator, account_id: str) -> DeviceInfo:
-    """Return the device for a billing account."""
-    nickname = text(coordinator.data.accounts[account_id].get("nickname"))
-    return DeviceInfo(
-        identifiers={(DOMAIN, f"account_{account_id}")},
-        entry_type=DeviceEntryType.SERVICE,
-        manufacturer=MANUFACTURER,
-        name=f"Contact Energy {nickname or 'account'}",
-    )
+@callback
+def register_account_devices(
+    hass: HomeAssistant,
+    entry: ContactEnergyConfigEntry,
+    coordinator: AccountCoordinator,
+) -> None:
+    """Create the account devices, which contract devices link to by id."""
+    registry = dr.async_get(hass)
+    for account_id, detail in coordinator.data.accounts.items():
+        device = registry.async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, f"account_{account_id}")},
+            entry_type=DeviceEntryType.SERVICE,
+            manufacturer=MANUFACTURER,
+            name=f"Contact Energy {text(detail.get('nickname')) or 'account'}",
+        )
+        coordinator.device_ids[account_id] = device.id
+
+
+def account_device(account_id: str) -> DeviceInfo:
+    """Return the link to an account device that is already registered."""
+    return DeviceInfo(identifiers={(DOMAIN, f"account_{account_id}")})
 
 
 def contract_device(coordinator: AccountCoordinator, contract: Contract) -> DeviceInfo:
@@ -33,7 +48,7 @@ def contract_device(coordinator: AccountCoordinator, contract: Contract) -> Devi
         entry_type=DeviceEntryType.SERVICE,
         manufacturer=MANUFACTURER,
         name=f"Contact Energy {kind}{suffix}",
-        via_device=(DOMAIN, f"account_{contract.account_id}"),
+        via_device_id=coordinator.device_ids[contract.account_id],
     )
 
 

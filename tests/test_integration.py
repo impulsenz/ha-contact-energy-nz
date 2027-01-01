@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from homeassistant.components.recorder.statistics import statistics_during_period
 from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.recorder import get_instance
 from homeassistant.util import dt as dt_util
 import pytest
@@ -154,3 +155,19 @@ async def test_changed_password_asks_to_sign_in_again(hass, contact):
     assert result["reason"] == "reauth_successful"
     await hass.async_block_till_done(wait_background_tasks=True)
     assert entry.state is ConfigEntryState.LOADED
+
+
+async def test_contract_devices_belong_to_the_account(hass, caplog):
+    entry = await setup(hass)
+    devices = {
+        identifier: device
+        for device in dr.async_entries_for_config_entry(
+            dr.async_get(hass), entry.entry_id
+        )
+        for _, identifier in device.identifiers
+    }
+    account = devices["account_500"]
+    assert account.name == "Contact Energy Example Street"
+    for contract in ("111", "222", "333"):
+        assert devices[f"contract_{contract}"].via_device_id == account.id
+    assert "deprecated" not in caplog.text
