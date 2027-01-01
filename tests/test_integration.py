@@ -171,3 +171,19 @@ async def test_contract_devices_belong_to_the_account(hass, caplog):
     for contract in ("111", "222", "333"):
         assert devices[f"contract_{contract}"].via_device_id == account.id
     assert "deprecated" not in caplog.text
+
+
+async def test_values_show_before_the_import_finishes(hass, contact):
+    seen = {}
+
+    def on_usage(contract, interval, day):
+        oldest = contact.published_to - timedelta(days=BACKFILL_DAYS - 2)
+        if interval == "hourly" and day == oldest:
+            for key in ("111_latest_day", "111_day_energy", "111_month_energy"):
+                seen[key] = state(hass, key)
+
+    contact.on_usage = on_usage
+    await setup(hass)
+    assert seen["111_latest_day"] == contact.published_to.isoformat()
+    assert float(seen["111_day_energy"]) in (23, 24, 25)
+    assert float(seen["111_month_energy"]) == 50

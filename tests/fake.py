@@ -35,6 +35,7 @@ class FakeContact:
         self.rejected_keys = set()
         self.failing_days = set()
         self.calls = []
+        self.on_usage = None
 
     def request(self, method, url, *, headers, params=None, json=None, **kwargs):
         path = url.split(".net", 1)[1]
@@ -63,6 +64,8 @@ class FakeContact:
 
     def _usage(self, contract, params):
         start = date.fromisoformat(params["from"])
+        if self.on_usage:
+            self.on_usage(contract, params["interval"], start)
         if params["interval"] == "monthly":
             return FakeResponse(
                 200,

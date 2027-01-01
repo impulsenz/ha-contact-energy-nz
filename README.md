@@ -14,7 +14,7 @@ You need [HACS](https://hacs.xyz) and Home Assistant 2026.8 or newer.
 3. Download **Contact Energy NZ**, then restart Home Assistant.
 4. Go to **Settings → Devices & services → Add integration**, choose **Contact Energy NZ** and sign in with your Contact Energy email address and password.
 
-The first import fetches 90 days, one day at a time. Usage sensors are unavailable until it finishes, usually within a few minutes.
+Recent usage appears within a minute or so. The 90 days of history for the Energy dashboard are fetched one day at a time and saved at the end, which takes about 5 minutes, so avoid restarting Home Assistant until then.
 
 ## Energy dashboard
 

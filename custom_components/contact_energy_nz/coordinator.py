@@ -133,6 +133,7 @@ class UsageCoordinator(DataUpdateCoordinator[dict[str, UsageData]]):
             result[contract.contract_id] = new
             try:
                 new.months = await self._async_months(contract) or old.months
+                self._publish(contract, new)
                 # Contact only has monthly figures for gas.
                 if contract.kind == ELECTRICITY:
                     await self._async_hours(contract, new)
@@ -144,6 +145,40 @@ class UsageCoordinator(DataUpdateCoordinator[dict[str, UsageData]]):
         if contracts and len(errors) == len(contracts):
             raise UpdateFailed(str(errors[0]))
         return result
+
+    def _publish(self, contract: Contract, data: UsageData) -> None:
+        """Show values now, as the first import can take several minutes."""
+        self.data = {**(self.data or {}), contract.contract_id: data}
+        self.async_update_listeners()
+
+    async def _async_day(self, contract: Contract, day: date) -> dict[datetime, Usage]:
+        """Fetch one day's hours; empty if they aren't published yet."""
+        rows = await self.client.async_get_usage(
+            contract.account_id, contract.contract_id, "hourly", day, day
+        )
+        # Ignore anything outside the day that was asked for.
+        return {
+            start: usage
+            for start, usage in parse_hours(rows).items()
+            if start.astimezone(NZ_TIME_ZONE).date() == day
+        }
+
+    async def _async_preview(
+        self, contract: Contract, data: UsageData, today: date
+    ) -> None:
+        """Find the newest published day before starting a long import."""
+        for days_ago in range(1, REFETCH_DAYS + 1):
+            day = today - timedelta(days=days_ago)
+            try:
+                hours = await self._async_day(contract, day)
+            except CannotConnect:
+                # The import retries this day and reports lasting problems.
+                continue
+            if hours:
+                data.latest_day = day
+                data.day = total(list(hours.values()))
+                self._publish(contract, data)
+                return
 
     async def _async_months(self, contract: Contract) -> dict[date, Usage]:
         today = dt_util.now(NZ_TIME_ZONE).date()
@@ -162,6 +197,7 @@ class UsageCoordinator(DataUpdateCoordinator[dict[str, UsageData]]):
         last = await async_last_hour(self.hass, contract.contract_id)
         if last is None:
             first_day = today - timedelta(days=BACKFILL_DAYS)
+            await self._async_preview(contract, data, today)
         else:
             first_day = max(
                 last.astimezone(NZ_TIME_ZONE).date() - timedelta(days=REFETCH_DAYS),
@@ -174,13 +210,7 @@ class UsageCoordinator(DataUpdateCoordinator[dict[str, UsageData]]):
         current = first_day
         while current < today:
             try:
-                rows = await self.client.async_get_usage(
-                    contract.account_id,
-                    contract.contract_id,
-                    "hourly",
-                    current,
-                    current,
-                )
+                day_hours = await self._async_day(contract, current)
             except CannotConnect as err:
                 failed += 1
                 error = err
@@ -188,16 +218,11 @@ class UsageCoordinator(DataUpdateCoordinator[dict[str, UsageData]]):
                     break
             else:
                 failed = 0
-                # Ignore anything outside the day that was asked for.
-                day_hours = {
-                    start: usage
-                    for start, usage in parse_hours(rows).items()
-                    if start.astimezone(NZ_TIME_ZONE).date() == current
-                }
                 if day_hours:
                     hours.update(day_hours)
-                    data.latest_day = current
-                    data.day = total(list(day_hours.values()))
+                    if data.latest_day is None or current >= data.latest_day:
+                        data.latest_day = current
+                        data.day = total(list(day_hours.values()))
             current += timedelta(days=1)
             await asyncio.sleep(REQUEST_SPACING)
 
