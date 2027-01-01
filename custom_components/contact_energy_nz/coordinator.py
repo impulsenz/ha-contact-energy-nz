@@ -359,18 +359,22 @@ class UsageCoordinator(_Coordinator[dict[str, UsageData]]):
         )
 
     async def _async_read(self) -> dict[str, UsageData]:
-        previous = self.data or {}
-        result: dict[str, UsageData] = {}
-        contracts = self._contracts()
         # If the GST setting has changed, show that straight away, whatever Contact
         # answers. While Home Assistant starts, this would hold up the sensors.
         if self.hass.state is CoreState.running:
             await async_flush(self.hass)
-            for contract in contracts:
+            for contract in self._contracts():
                 await self._async_store(contract, {})
                 await self._async_store(contract, {}, monthly=True)
+
+        previous = self.data or {}
+        result: dict[str, UsageData] = {}
         errors: list[CannotConnect] = []
-        for contract in contracts:
+        # Another service can turn up meanwhile, and asking for a second update then
+        # may do nothing, so look again after each one.
+        while contract := next(
+            (c for c in self._contracts() if c.contract_id not in result), None
+        ):
             old = previous.get(contract.contract_id, UsageData())
             new = UsageData(old.latest_day, old.day, old.months)
             result[contract.contract_id] = new
@@ -379,7 +383,11 @@ class UsageCoordinator(_Coordinator[dict[str, UsageData]]):
             except CannotConnect as err:
                 self._do_without(f"All {contract.kind} usage", err)
                 errors.append(err)
-        if contracts and len(errors) == len(contracts):
+            except Exception:
+                # Some answers may not be saved, so ask for everything missing again.
+                self._history.pop(contract.contract_id, None)
+                raise
+        if errors and len(errors) == len(result):
             raise errors[0]
         return result
 

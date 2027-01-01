@@ -283,7 +283,7 @@ async def test_interrupted_import_carries_on(hass, contact, new_service):
     assert len(asked & saved) < 10
 
 
-async def test_interrupted_save_loses_no_costs(hass, contact):
+async def test_interrupted_save_loses_nothing(hass, contact):
     """A day with usage isn't asked for again, so that has to be saved last."""
     older = []
 
@@ -670,6 +670,21 @@ async def test_services_that_were_missing_appear(hass, contact):
     assert float(state(hass, "777_month_energy")) == 50
     assert float(state(hass, "500_broadband_period")) == 50.5
     assert float(state(hass, "444_monthly_price")) == 85
+
+
+async def test_service_that_appears_during_a_usage_update(hass, contact):
+    """Home Assistant ignores a request for an update while one is running."""
+    contact.account = account_with(ONLY_ELECTRICITY)
+    entry = add_login(hass)
+
+    def on_usage(contract, interval, day):
+        contact.on_usage = None
+        contact.account = ACCOUNT
+        hass.async_create_task(entry.runtime_data.account.async_refresh())
+
+    contact.on_usage = on_usage
+    await setup(hass, entry)
+    assert float(state(hass, "222_month_energy")) == 50
 
 
 async def test_parts_that_fail_keep_their_last_values(hass, contact):
