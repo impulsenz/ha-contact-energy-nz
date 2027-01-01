@@ -46,7 +46,7 @@ What appears depends on what Contact returns for your account.
 | Electricity, smart meter | Hourly, daily and monthly | Yes |
 | Electricity, older meter | Monthly | Not yet |
 | Natural gas and piped LPG | Monthly | Not yet |
-| Broadband (fibre, wireless, ADSL, VDSL) | Daily and per billing period | Not yet |
+| Broadband (fibre, wireless, ADSL, VDSL) | Daily and per billing period | Yes |
 | Solar | Amount sold, rate and credit from the latest bill only | Not yet |
 | Prepay | As above, plus days remaining | Not yet |
 
