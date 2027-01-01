@@ -21,19 +21,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [api, integration]
+        part: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
           python-version: "3.14"
-      - run: pip install uv && uv pip install --system pytest-homeassistant-custom-component
+      - run: pip install uv && uv pip install --system pytest-homeassistant-custom-component pytest-split
       # The test plugin patches this library, so it must be the version that
       # Home Assistant pins rather than the newest or oldest one allowed.
       - run: >-
           uv pip install --system habluetooth -c
           "$(python -c 'import homeassistant, os; print(os.path.dirname(homeassistant.__file__))')/package_constraints.txt"
-      - run: pytest -q --tb=short tests/test_${{ matrix.suite }}.py
+      - run: pytest -q --tb=short --durations=5 --splits 4 --group ${{ matrix.part }}
   hassfest:
     runs-on: ubuntu-latest
     steps:

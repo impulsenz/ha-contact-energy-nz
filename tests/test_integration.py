@@ -250,10 +250,14 @@ async def test_no_broadband_sensors_without_data(hass, contact):
     assert state(hass, "500_broadband_period") is None
 
 
-def assert_continuous(rows, first_day):
-    assert (
-        dt_util.utc_from_timestamp(rows[0]["start"]).astimezone(NZ).date() == first_day
-    )
+def assert_continuous(rows, first_day, last_day):
+    starts = [row["start"] for row in rows]
+    days = [dt_util.utc_from_timestamp(s).astimezone(NZ).date() for s in starts]
+    assert (days[0], days[-1]) == (first_day, last_day)
+    # The made-up data has no second 2 am when daylight saving ends.
+    gaps = [b - a for a, b in zip(starts, starts[1:], strict=False)]
+    assert max(gaps) <= 2 * 3600
+    assert sum(gap > 3600 for gap in gaps) <= 1
     assert [row["sum"] for row in rows] == pytest.approx(range(1, len(rows) + 1))
 
 
@@ -262,8 +266,7 @@ async def test_older_history_is_added_once(hass, contact, ranges_work):
     contact.ranges_work = ranges_work
     entry = await setup(hass)
     rows = await stored(hass, "consumption")
-    assert_continuous(rows, contact.history_from)
-    assert len(rows) > 200 * 24
+    assert_continuous(rows, contact.history_from, contact.published_to)
     assert entry.data["history_done"] == ["111"]
     if ranges_work:
         assert len(contact.calls) < 40
@@ -280,12 +283,13 @@ async def test_older_history_carries_on_after_a_failure(hass, contact):
     entry = await setup(hass)
     assert "history_done" not in entry.data
     partial = await stored(hass, "consumption")
-    assert_continuous(partial, contact.failing_before)
+    assert_continuous(partial, contact.failing_before, contact.published_to)
 
     contact.failing_before = None
     await entry.runtime_data.usage.async_refresh()
     await async_wait_recording_done(hass)
-    assert_continuous(await stored(hass, "consumption"), contact.history_from)
+    complete = await stored(hass, "consumption")
+    assert_continuous(complete, contact.history_from, contact.published_to)
     assert entry.data["history_done"] == ["111"]
 
 

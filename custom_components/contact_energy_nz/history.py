@@ -70,7 +70,7 @@ async def async_flush(hass: HomeAssistant) -> None:
 
 
 async def async_first_hour(hass: HomeAssistant, contract_id: str) -> datetime | None:
-    """Return the oldest stored hour for a contract, to the nearest day."""
+    """Return the oldest stored hour for a contract."""
     stat_id = statistic_id(contract_id, "consumption")
     found = await get_instance(hass).async_add_executor_job(
         statistics_during_period,
@@ -78,7 +78,8 @@ async def async_first_hour(hass: HomeAssistant, contract_id: str) -> datetime | 
         datetime.fromtimestamp(0, UTC),
         None,
         {stat_id},
-        "day",
+        # Days would start at midnight in Home Assistant's time zone, not Contact's.
+        "hour",
         None,
         {"state"},
     )
