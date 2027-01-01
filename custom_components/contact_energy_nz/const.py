@@ -13,6 +13,12 @@ NZ_TIME_ZONE = ZoneInfo("Pacific/Auckland")
 
 # Days of hourly usage imported the first time.
 BACKFILL_DAYS = 90
+# How far back older history is then fetched: 15 months, as on Contact's website.
+HISTORY_DAYS = 456
+# Days of hourly usage asked for in one request.
+RANGE_DAYS = 31
+# Config entry key listing the contracts whose older history is complete.
+CONF_HISTORY_DONE = "history_done"
 # Days before the newest stored hour that are fetched again, because Contact
 # publishes late and sometimes revises.
 REFETCH_DAYS = 5

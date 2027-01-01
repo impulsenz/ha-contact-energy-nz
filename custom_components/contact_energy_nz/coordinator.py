@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, timedelta
 import logging
 from typing import Any
 
@@ -17,25 +17,37 @@ from homeassistant.util import dt as dt_util
 from .api import CannotConnect, ContactEnergyClient, InvalidAuth
 from .const import (
     BACKFILL_DAYS,
+    CONF_HISTORY_DONE,
     DOMAIN,
+    HISTORY_DAYS,
     MAX_FAILED_DAYS,
     MAX_FETCH_DAYS,
     NZ_TIME_ZONE,
+    RANGE_DAYS,
     REFETCH_DAYS,
     REQUEST_SPACING,
     UPDATE_INTERVAL,
 )
-from .history import async_last_hour, async_store
+from .history import (
+    async_first_hour,
+    async_flush,
+    async_has_broadband,
+    async_last_hour,
+    async_store,
+    async_store_broadband,
+)
 from .models import (
     ELECTRICITY,
     OTHER,
     AccountData,
+    Broadband,
     Contract,
     Usage,
     UsageData,
     account_ids,
     merge_plans,
     parse_bill,
+    parse_broadband,
     parse_contracts,
     parse_hours,
     parse_months,
@@ -103,6 +115,11 @@ class AccountCoordinator(DataUpdateCoordinator[AccountData]):
                     data.contracts[contract_id] = Contract(
                         contract_id, account_id, OTHER, {}
                     )
+            # Only ask about broadband where there is something besides energy.
+            for account_id in dict.fromkeys(
+                c.account_id for c in data.contracts.values() if c.kind == OTHER
+            ):
+                await self._async_broadband(account_id, data)
         except InvalidAuth as err:
             raise ConfigEntryAuthFailed(str(err)) from err
         except CannotConnect as err:
@@ -119,6 +136,35 @@ class AccountCoordinator(DataUpdateCoordinator[AccountData]):
             _LOGGER.debug("One account is unavailable: %s", err)
             return self.data.accounts.get(account_id) if self.data else None
         return response.get("accountDetail")
+
+    async def _async_broadband(self, account_id: str, data: AccountData) -> None:
+        """Read broadband usage, keeping the previous figures if that fails."""
+        today = dt_util.now(NZ_TIME_ZONE).date()
+        old = self.data.broadband.get(account_id) if self.data else None
+        stored = await async_has_broadband(self.hass, account_id)
+        try:
+            periods, days = [
+                parse_broadband(
+                    await self.client.async_get_broadband(
+                        account_id, interval, today - timedelta(days=age), today
+                    ),
+                    NZ_TIME_ZONE,
+                )
+                for interval, age in (
+                    ("monthly", 100),
+                    ("daily", 10 if stored else HISTORY_DAYS),
+                )
+            ]
+        except CannotConnect as err:
+            _LOGGER.debug("Broadband usage unavailable: %s", err)
+            if old:
+                data.broadband[account_id] = old
+            return
+        # Today's figure is still growing.
+        days = {day: used for day, used in days.items() if day < today}
+        await async_store_broadband(self.hass, account_id, days)
+        if periods or days:
+            data.broadband[account_id] = Broadband(periods, days)
 
     async def _async_bill(self, account_id: str, data: AccountData) -> None:
         """Read the latest bill, keeping the previous one if that fails."""
@@ -188,16 +234,18 @@ class UsageCoordinator(DataUpdateCoordinator[dict[str, UsageData]]):
         self.data = {**(self.data or {}), contract.contract_id: data}
         self.async_update_listeners()
 
-    async def _async_day(self, contract: Contract, day: date) -> dict[datetime, Usage]:
-        """Fetch one day's hours; empty if they aren't published yet."""
+    async def _async_days(
+        self, contract: Contract, first_day: date, last_day: date
+    ) -> dict[datetime, Usage]:
+        """Ask for some days' hours; empty if they aren't published."""
         rows = await self.client.async_get_usage(
-            contract.account_id, contract.contract_id, "hourly", day, day
+            contract.account_id, contract.contract_id, "hourly", first_day, last_day
         )
-        # Ignore anything outside the day that was asked for.
+        # Ignore anything outside the days that were asked for.
         return {
             start: usage
             for start, usage in parse_hours(rows).items()
-            if start.astimezone(NZ_TIME_ZONE).date() == day
+            if first_day <= start.astimezone(NZ_TIME_ZONE).date() <= last_day
         }
 
     async def _async_preview(
@@ -207,7 +255,7 @@ class UsageCoordinator(DataUpdateCoordinator[dict[str, UsageData]]):
         for days_ago in range(1, REFETCH_DAYS + 1):
             day = today - timedelta(days=days_ago)
             try:
-                hours = await self._async_day(contract, day)
+                hours = await self._async_days(contract, day, day)
             except CannotConnect:
                 # The import retries this day and reports lasting problems.
                 continue
@@ -229,7 +277,7 @@ class UsageCoordinator(DataUpdateCoordinator[dict[str, UsageData]]):
         return parse_months(rows)
 
     async def _async_hours(self, contract: Contract, data: UsageData) -> None:
-        """Fetch recent days one at a time and store their hours."""
+        """Fetch recent days and store their hours."""
         today = dt_util.now(NZ_TIME_ZONE).date()
         last = await async_last_hour(self.hass, contract.contract_id)
         if last is None:
@@ -242,34 +290,109 @@ class UsageCoordinator(DataUpdateCoordinator[dict[str, UsageData]]):
             )
 
         hours: dict[datetime, Usage] = {}
+        error: CannotConnect | None = None
+        while first_day < today and error is None:
+            last_day = min(
+                first_day + timedelta(days=RANGE_DAYS - 1), today - timedelta(days=1)
+            )
+            found, error = await self._async_range(contract, first_day, last_day)
+            hours.update(found)
+            first_day = last_day + timedelta(days=1)
+
+        if hours:
+            newest = max(hours).astimezone(NZ_TIME_ZONE).date()
+            if data.latest_day is None or newest >= data.latest_day:
+                data.latest_day = newest
+                data.day = total(
+                    [
+                        usage
+                        for start, usage in hours.items()
+                        if start.astimezone(NZ_TIME_ZONE).date() == newest
+                    ]
+                )
+            await self._async_save(contract, hours)
+            self._publish(contract, data)
+        if error is not None:
+            if not hours:
+                raise error
+            return
+        await self._async_older(contract, today)
+
+    async def _async_save(
+        self, contract: Contract, hours: dict[datetime, Usage]
+    ) -> None:
+        await async_store(
+            self.hass,
+            contract.contract_id,
+            f"Contact Energy {contract.contract_id}",
+            min(hours),
+            hours,
+        )
+
+    async def _async_older(self, contract: Contract, today: date) -> None:
+        """Extend the history back to where Contact's records start, once."""
+        entry = self.config_entry
+        done = entry.data.get(CONF_HISTORY_DONE, [])
+        if contract.contract_id in done:
+            return
+        await async_flush(self.hass)
+        oldest = await async_first_hour(self.hass, contract.contract_id)
+        if oldest is None:
+            return
+        limit = today - timedelta(days=HISTORY_DAYS)
+        last_day = oldest.astimezone(NZ_TIME_ZONE).date() - timedelta(days=1)
+        hours: dict[datetime, Usage] = {}
+        error: CannotConnect | None = None
+        while last_day >= limit:
+            first_day = max(limit, last_day - timedelta(days=RANGE_DAYS - 1))
+            found, error = await self._async_range(contract, first_day, last_day)
+            # Hours before a failure are kept, and the next update carries on.
+            hours.update(found)
+            if error is not None or not found:
+                break
+            last_day = first_day - timedelta(days=1)
+        if hours:
+            await self._async_save(contract, hours)
+        if error is not None:
+            _LOGGER.debug("Older history will be continued later: %s", error)
+            return
+        self.hass.config_entries.async_update_entry(
+            entry,
+            data={**entry.data, CONF_HISTORY_DONE: [*done, contract.contract_id]},
+        )
+
+    async def _async_range(
+        self, contract: Contract, first_day: date, last_day: date
+    ) -> tuple[dict[datetime, Usage], CannotConnect | None]:
+        """Fetch hours for some days, and the error if that had to stop early.
+
+        Contact may answer a range with only part of it, so days it left out are
+        then asked for one at a time.
+        """
+        count = (last_day - first_day).days + 1
+        missing = {first_day + timedelta(days=n) for n in range(count)}
+        hours: dict[datetime, Usage] = {}
+        try:
+            hours = await self._async_days(contract, first_day, last_day)
+            if not hours and count > 1:
+                hours = await self._async_days(contract, last_day, last_day)
+            if not hours:
+                return {}, None
+        except CannotConnect as err:
+            _LOGGER.debug("Fetching one day at a time instead: %s", err)
+        missing -= {start.astimezone(NZ_TIME_ZONE).date() for start in hours}
+
         failed = 0
         error: CannotConnect | None = None
-        current = first_day
-        while current < today:
+        # Newest first, so an early stop leaves no gap after the oldest hour.
+        for day in sorted(missing, reverse=True):
+            await asyncio.sleep(REQUEST_SPACING)
             try:
-                day_hours = await self._async_day(contract, current)
+                hours.update(await self._async_days(contract, day, day))
+                failed = 0
             except CannotConnect as err:
                 failed += 1
                 error = err
                 if failed >= MAX_FAILED_DAYS:
-                    break
-            else:
-                failed = 0
-                if day_hours:
-                    hours.update(day_hours)
-                    if data.latest_day is None or current >= data.latest_day:
-                        data.latest_day = current
-                        data.day = total(list(day_hours.values()))
-            current += timedelta(days=1)
-            await asyncio.sleep(REQUEST_SPACING)
-
-        if hours:
-            await async_store(
-                self.hass,
-                contract.contract_id,
-                f"Contact Energy {contract.contract_id}",
-                datetime.combine(first_day, time(), NZ_TIME_ZONE),
-                hours,
-            )
-        elif error is not None:
-            raise error
+                    return hours, err
+        return hours, None if hours else error

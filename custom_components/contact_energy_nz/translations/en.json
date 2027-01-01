@@ -177,6 +177,18 @@
       },
       "meter_reading": {
         "name": "Last meter reading: {name}"
+      },
+      "broadband_period": {
+        "name": "Broadband usage this billing period"
+      },
+      "broadband_previous_period": {
+        "name": "Broadband usage last billing period"
+      },
+      "broadband_day": {
+        "name": "Broadband latest day usage"
+      },
+      "broadband_latest_day": {
+        "name": "Broadband latest day with data"
       }
     }
   }

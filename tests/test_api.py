@@ -7,7 +7,7 @@ import pytest
 
 from custom_components.contact_energy_nz import api, models
 
-from .fake import ACCOUNT, EMAIL, PASSWORD, FakeContact
+from .fake import ACCOUNT, EMAIL, NZ, PASSWORD, FakeContact
 
 
 def make_client(contact, password=PASSWORD):
@@ -134,3 +134,13 @@ def test_rates_keep_the_unit_on_the_bill():
     ]
     bill = models.parse_bill({"VariableCharges": charges})
     assert bill.units == {"Peak": "kWh", "Bottle": "each"}
+
+
+def test_broadband_dates_sent_as_utc_are_new_zealand_days():
+    def read(start):
+        row = {"rangeStart": start, "totalGigabytes": "1.5"}
+        return models.parse_broadband({"services": [{"usage": [row]}]}, NZ)
+
+    for start in ("2026-12-31T11:00:00Z", "2027-01-01T00:00:00", "2027-01-01"):
+        assert read(start) == {date(2027, 1, 1): 1.5}
+    assert models.parse_broadband({"services": None}, NZ) == {}

@@ -12,7 +12,7 @@ from homeassistant.components.sensor import (
     SensorEntity,
     SensorEntityDescription,
 )
-from homeassistant.const import EntityCategory, UnitOfEnergy
+from homeassistant.const import EntityCategory, UnitOfEnergy, UnitOfInformation
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
@@ -27,6 +27,7 @@ from .models import (
     OTHER,
     AccountData,
     Bill,
+    Broadband,
     Contract,
     Plan,
     Usage,
@@ -35,6 +36,7 @@ from .models import (
     has_path,
     identifier,
     items,
+    latest,
     latest_payment,
     lookup,
     number,
@@ -225,7 +227,31 @@ def _payment(index: int) -> Callable[[AccountData, str], Value]:
     return value
 
 
+def _broadband(key: str, attribute: str, position: int = 1) -> DetailSensorDescription:
+    def value(data: AccountData, account_id: str) -> Value:
+        usage = getattr(data.broadband.get(account_id, Broadband()), attribute)
+        found = latest(usage, position)
+        return found[1] if found else None
+
+    return DetailSensorDescription(
+        key=key,
+        value=value,
+        device_class=SensorDeviceClass.DATA_SIZE,
+        native_unit_of_measurement=UnitOfInformation.GIGABYTES,
+        suggested_display_precision=1,
+    )
+
+
+def _broadband_day(data: AccountData, account_id: str) -> Value:
+    found = latest(data.broadband.get(account_id, Broadband()).days)
+    return found[0] if found else None
+
+
 ACCOUNT_DETAILS = (
+    _broadband("broadband_period", "periods"),
+    _broadband("broadband_previous_period", "periods", 2),
+    _broadband("broadband_day", "days"),
+    _detail("broadband_latest_day", _broadband_day),
     _detail("last_payment_date", _payment(0)),
     _detail("last_payment_amount", _payment(1), money=True),
     _detail("bill_charges", _from_bill("charges"), money=True),

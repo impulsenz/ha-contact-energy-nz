@@ -39,6 +39,11 @@ class FakeContact:
         self.account = ACCOUNT
         self.second_account_status = 200
         self.monthly_fails = False
+        self.broadband_status = 200
+        self.history_from = self.published_to - timedelta(days=200)
+        # Whether a date range is answered in full or with only its first day
+        self.ranges_work = True
+        self.failing_before = None
 
     def request(self, method, url, *, headers, params=None, json=None, **kwargs):
         path = url.split(".net", 1)[1]
@@ -61,6 +66,8 @@ class FakeContact:
             return FakeResponse(200, PLAN)
         if path.startswith("/usage/v2/"):
             return self._usage(path.rsplit("/", 1)[1], params)
+        if path == "/devoli/v2/bbusage":
+            return FakeResponse(self.broadband_status, _broadband(params))
         if path == "/interactive-bill":
             return FakeResponse(200, BILL)
         return FakeResponse(403, {})
@@ -84,14 +91,28 @@ class FakeContact:
                     ),
                 ],
             )
-        if contract == "222" or start in self.failing_days:
+        end = date.fromisoformat(params["to"])
+        days = [start + timedelta(days=n) for n in range((end - start).days + 1)]
+        if contract == "222" or self.failing_days.intersection(days):
             return FakeResponse(502, {})
-        if start > self.published_to:
-            return FakeResponse(200, [])
-        midnight = datetime(start.year, start.month, start.day)
-        return FakeResponse(
-            200, [_row(midnight + timedelta(hours=h), 1) for h in range(24)]
-        )
+        if self.failing_before and start < self.failing_before:
+            return FakeResponse(502, {})
+        rows = []
+        for day in days if self.ranges_work else days[:1]:
+            if self.history_from <= day <= self.published_to:
+                midnight = datetime(day.year, day.month, day.day)
+                rows += [_row(midnight + timedelta(hours=h), 1) for h in range(24)]
+        return FakeResponse(200, rows)
+
+
+def _broadband(params):
+    end = date.fromisoformat(params["end"])
+    gaps = {"monthly": (60, 30, 0), "daily": (2, 1, 0)}[params["range"]]
+    usage = [
+        {"rangeStart": str(end - timedelta(days=gap)), "totalGigabytes": size}
+        for gap, size in zip(gaps, (100.5, 200.5, 50.5), strict=True)
+    ]
+    return {"services": [{"usage": usage}]}
 
 
 def _row(start, value):

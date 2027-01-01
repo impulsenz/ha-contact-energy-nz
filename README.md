@@ -14,11 +14,15 @@ You need [HACS](https://hacs.xyz) and Home Assistant 2026.8 or newer.
 3. Download **Contact Energy NZ**, then restart Home Assistant.
 4. Go to **Settings → Devices & services → Add integration**, choose **Contact Energy NZ** and sign in with your Contact Energy email address and password.
 
-Recent usage appears within a minute or so. The 90 days of history for the Energy dashboard are fetched one day at a time and saved at the end, which takes about 5 minutes, so avoid restarting Home Assistant until then.
+Recent usage appears within a minute or so. Hourly history is then imported for the last 90 days, and after that back to 15 months, or as far as Contact has it. This runs in the background and can take from a few minutes to half an hour for each electricity service. If Home Assistant restarts first, it carries on afterwards.
 
 ## Energy dashboard
 
 Go to **Settings → Dashboards → Energy → Add consumption**. Pick the statistic named **Contact Energy _number_ consumption**. To include costs, choose **Use an entity tracking the total costs** and pick the matching **cost** statistic.
+
+## Graphs of past usage
+
+Add a **Statistics graph** card to a dashboard and pick any of the statistics whose names start with **Contact Energy**. Choose **Change** as the value to show usage or cost per hour, day, week or month.
 
 ## What you get
 
@@ -28,6 +32,8 @@ What appears depends on what Contact returns for your account.
 | --- | --- |
 | Hourly history (electricity) | Usage, cost, off-peak usage and cost, free usage |
 | Usage sensors | Latest day: usage, cost, off-peak and free. This month and last month: usage and cost |
+| Broadband history | GB per day, for up to 15 months |
+| Broadband | GB used this billing period, last billing period and on the latest day, if Contact is your provider |
 | Rates | Price per kWh and per day for each charge on your latest bill, including GST |
 | Billing | Balance, amount due and due date, last payment, latest bill and its period, next bill date and amount |
 | Service | Plan name, dates and early termination fee, last meter reading, meter reading dates, ICP number (off by default) |
@@ -56,6 +62,10 @@ To check without Home Assistant, run `python scripts/probe.py` from a copy of th
 ## Thanks
 
 The API has been mapped by several community projects, which were used as references: [PeteGoo](https://github.com/PeteGoo/ha-contact-energy), [user01010111](https://github.com/user01010111/ha-contact-energy), [garethcheyne](https://github.com/garethcheyne/ha-contact-energy) and [iamawumpas](https://github.com/iamawumpas/Contact-Energy).
+
+## Logo
+
+The Contact Energy name and logo are trademarks of Contact Energy Limited. They are used only to identify the service this integration connects to, don't imply any endorsement, and aren't covered by the licence below.
 
 ## Licence
 

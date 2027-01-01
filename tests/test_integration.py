@@ -20,7 +20,7 @@ from custom_components.contact_energy_nz.diagnostics import (
     async_get_config_entry_diagnostics,
 )
 
-from .fake import ACCOUNT, BILL, EMAIL, PASSWORD, FakeContact
+from .fake import ACCOUNT, BILL, EMAIL, NZ, PASSWORD, FakeContact
 
 PACKAGE = "custom_components.contact_energy_nz"
 
@@ -52,7 +52,7 @@ async def stored(hass, suffix):
     found = await get_instance(hass).async_add_executor_job(
         statistics_during_period,
         hass,
-        dt_util.utcnow() - timedelta(days=200),
+        dt_util.utcnow() - timedelta(days=500),
         None,
         {stat_id},
         "hour",
@@ -233,3 +233,73 @@ async def test_hours_are_stored_without_monthly_figures(hass, contact):
     await setup(hass)
     assert await stored(hass, "consumption")
     assert state(hass, "111_latest_day") == contact.published_to.isoformat()
+
+
+async def test_broadband_usage(hass, contact):
+    await setup(hass)
+    assert float(state(hass, "500_broadband_period")) == 50.5
+    assert float(state(hass, "500_broadband_previous_period")) == 200.5
+    # Today is left out, as it isn't finished.
+    assert float(state(hass, "500_broadband_day")) == 200.5
+
+
+async def test_no_broadband_sensors_without_data(hass, contact):
+    contact.broadband_status = 502
+    entry = await setup(hass)
+    assert entry.state is ConfigEntryState.LOADED
+    assert state(hass, "500_broadband_period") is None
+
+
+def assert_continuous(rows, first_day):
+    assert (
+        dt_util.utc_from_timestamp(rows[0]["start"]).astimezone(NZ).date() == first_day
+    )
+    assert [row["sum"] for row in rows] == pytest.approx(range(1, len(rows) + 1))
+
+
+@pytest.mark.parametrize("ranges_work", [True, False])
+async def test_older_history_is_added_once(hass, contact, ranges_work):
+    contact.ranges_work = ranges_work
+    entry = await setup(hass)
+    rows = await stored(hass, "consumption")
+    assert_continuous(rows, contact.history_from)
+    assert len(rows) > 200 * 24
+    assert entry.data["history_done"] == ["111"]
+    if ranges_work:
+        assert len(contact.calls) < 40
+
+    contact.calls.clear()
+    await entry.runtime_data.usage.async_refresh()
+    await async_wait_recording_done(hass)
+    assert len(contact.calls) < 10
+    assert len(await stored(hass, "consumption")) == len(rows)
+
+
+async def test_older_history_carries_on_after_a_failure(hass, contact):
+    contact.failing_before = contact.published_to - timedelta(days=130)
+    entry = await setup(hass)
+    assert "history_done" not in entry.data
+    partial = await stored(hass, "consumption")
+    assert_continuous(partial, contact.failing_before)
+
+    contact.failing_before = None
+    await entry.runtime_data.usage.async_refresh()
+    await async_wait_recording_done(hass)
+    assert_continuous(await stored(hass, "consumption"), contact.history_from)
+    assert entry.data["history_done"] == ["111"]
+
+
+async def test_broadband_history(hass, contact):
+    await setup(hass)
+    stat_id = f"{DOMAIN}:500_broadband"
+    found = await get_instance(hass).async_add_executor_job(
+        statistics_during_period,
+        hass,
+        dt_util.utcnow() - timedelta(days=30),
+        None,
+        {stat_id},
+        "hour",
+        None,
+        {"state", "sum"},
+    )
+    assert [row["sum"] for row in found[stat_id]] == [100.5, 301.0]

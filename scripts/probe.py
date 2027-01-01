@@ -47,6 +47,13 @@ async def main():
                 await client.async_get_bill(account_id)
             except api.ContactEnergyError as err:
                 print(f"Bill: {err}")
+            for interval, days in (("monthly", 100), ("daily", 10)):
+                try:
+                    await client.async_get_broadband(
+                        account_id, interval, today - timedelta(days=days), today
+                    )
+                except api.ContactEnergyError as err:
+                    print(f"Broadband: {err}")
             for contract in models.parse_contracts(account_id, detail or {}):
                 print(f"\nContract type: {contract.kind}")
                 for interval, start, end in (

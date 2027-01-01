@@ -210,6 +210,26 @@ class ContactEnergyClient:
             raise CannotConnect("usage: unexpected response")
         return [row for row in data if isinstance(row, dict)]
 
+    async def async_get_broadband(
+        self, account_id: str, interval: str, start: date, end: date
+    ) -> dict[str, Any] | None:
+        """Return an account's broadband usage, or None if it has none.
+
+        Monthly figures follow the account's billing periods.
+        """
+        data = await self._async_call(
+            "GET",
+            "/devoli/v2/bbusage",
+            f"broadband_{interval}",
+            {
+                "ba": account_id,
+                "range": interval,
+                "start": start.isoformat(),
+                "end": end.isoformat(),
+            },
+        )
+        return data if isinstance(data, dict) else None
+
     async def async_get_bill(self, account_id: str) -> dict[str, Any] | None:
         """Return the latest bill, or None if there isn't one.
 

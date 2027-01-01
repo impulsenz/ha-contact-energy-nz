@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, tzinfo
 import math
 from typing import Any
 
@@ -50,6 +50,14 @@ class Bill:
 
 
 @dataclass
+class Broadband:
+    """Broadband usage in GB, by the first day of the period."""
+
+    periods: dict[date, float] = field(default_factory=dict)
+    days: dict[date, float] = field(default_factory=dict)
+
+
+@dataclass
 class AccountData:
     """Everything known about a login apart from usage."""
 
@@ -60,6 +68,7 @@ class AccountData:
     plans: dict[str, Plan]
     # Keyed by account id
     bills: dict[str, Bill] = field(default_factory=dict)
+    broadband: dict[str, Broadband] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -207,6 +216,34 @@ def merge_plans(plans: dict[str, Plan], response: dict[str, Any]) -> None:
             for name, value in found.items():
                 if value is not None:
                     setattr(plan, name, value)
+
+
+def parse_broadband(
+    response: dict[str, Any] | None, time_zone: tzinfo
+) -> dict[date, float]:
+    """Return GB by the first day of each period, over all connections."""
+    usage: dict[date, float] = {}
+    for service in items(response, "services"):
+        for row in items(service, "usage"):
+            gigabytes = number(row.get("totalGigabytes"))
+            start = _local_day(row.get("rangeStart"), time_zone)
+            if gigabytes is not None and start is not None:
+                usage[start] = usage.get(start, 0.0) + gigabytes
+    return usage
+
+
+def _local_day(value: Any, time_zone: tzinfo) -> date | None:
+    """Read a date, allowing for midnight in New Zealand being sent as UTC."""
+    try:
+        moment = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return day(value)
+    return moment.astimezone(time_zone).date() if moment.tzinfo else moment.date()
+
+
+def latest(usage: dict[date, float], position: int = 1) -> tuple[date, float] | None:
+    """Return the newest period and its usage, or an earlier one by position."""
+    return sorted(usage.items())[-position] if len(usage) >= position else None
 
 
 def latest_payment(detail: dict[str, Any]) -> tuple[date, float | None] | None:
