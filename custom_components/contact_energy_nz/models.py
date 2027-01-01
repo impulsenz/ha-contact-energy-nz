@@ -9,6 +9,7 @@ from typing import Any
 
 ELECTRICITY = "electricity"
 GAS = "gas"
+LPG = "LPG"
 OTHER = "other"
 
 
@@ -20,6 +21,12 @@ class Contract:
     account_id: str
     kind: str
     details: dict[str, Any] = field(repr=False)
+
+    @property
+    def hourly(self) -> bool:
+        """Whether there are hourly figures: only from electricity smart meters."""
+        meter = str(self.details.get("meterType")).upper()
+        return self.kind == ELECTRICITY and meter != "STANDARD METER"
 
 
 @dataclass
@@ -45,6 +52,11 @@ class Bill:
     # Price per unit, and per day, by contract id and then charge description
     rates: dict[str, dict[str, float]] = field(default_factory=dict)
     daily_charges: dict[str, dict[str, float]] = field(default_factory=dict)
+    # Solar: price per unit excluding GST, and units sold, by contract id
+    export_rates: dict[str, dict[str, float]] = field(default_factory=dict)
+    exported: dict[str, float] = field(default_factory=dict)
+    # Total including GST for each kind of service
+    services: dict[str, float] = field(default_factory=dict)
     # What each rate is per, by charge description
     units: dict[str, str] = field(default_factory=dict)
 
@@ -178,8 +190,10 @@ def parse_contracts(account_id: str, detail: dict[str, Any]) -> list[Contract]:
 def _contract_kind(item: dict[str, Any]) -> str:
     code = item.get("contractType")
     if code is not None:
-        return {"1": ELECTRICITY, "2": GAS}.get(str(code), OTHER)
+        return {"1": ELECTRICITY, "2": GAS, "3": LPG}.get(str(code), OTHER)
     label = str(item.get("type") or "").lower()
+    if "lpg" in label:
+        return LPG
     if "gas" in label:
         return GAS
     # Only electricity and gas connections have an ICP number.
@@ -272,22 +286,52 @@ def latest_payment(detail: dict[str, Any]) -> tuple[date, float | None] | None:
 
 def parse_bill(response: dict[str, Any]) -> Bill:
     """Read the figures from a bill, leaving out everything personal."""
+    variable = items(response, "VariableCharges")
+    used = [c for c in variable if c.get("ElectricityExport") is not True]
+    sold = [c for c in variable if c.get("ElectricityExport") is True]
+    exported: dict[str, float] = {}
+    for charge in sold:
+        contract_id = identifier(charge.get("Contract"))
+        units = number(charge.get("Consumption"))
+        if contract_id and units is not None:
+            key = contract_id.lstrip("0")
+            exported[key] = exported.get(key, 0.0) + abs(units)
+    services: dict[str, float] = {}
+    for header in items(response, "ClassificationHeaders"):
+        name = SERVICES.get(str(header.get("Classification")))
+        amount = money(header.get("AmountInclGST"))
+        if name and amount is not None:
+            services[name] = round(services.get(name, 0.0) + amount, 2)
     return Bill(
         charges=money(response.get("TotalCurrentCharges")),
         issued=day(response.get("PrintDate")),
         period_start=day(response.get("StartBillingPeriod")),
         period_end=day(response.get("EndBillingPeriod")),
-        rates=_unit_prices(items(response, "VariableCharges"), "Consumption"),
+        rates=_unit_prices(used, "Consumption"),
+        # Whether GST applies to what a household sells varies, so leave it off.
+        export_rates=_unit_prices(sold, "Consumption", gst=1),
+        exported=exported,
+        services=services,
         daily_charges=_unit_prices(items(response, "FixedCharges"), "Days"),
         units={
             description: "kWh" if unit.lower() == "kwh" else unit
-            for charge in items(response, "VariableCharges")
+            for charge in variable
             if (description := text(charge.get("Description")))
             and (unit := text(charge.get("UnitOfMeasure")))
         },
     )
 
 
+# Contact's codes for the services on a bill
+SERVICES = {
+    "001": "Electricity",
+    "002": "Natural gas",
+    "003": "Piped LPG",
+    "004": "Solar",
+    "005": "Broadband",
+    "007": "Other charges",
+    "008": "Other credits",
+}
 GST = 1.15
 # What a listed price can be multiplied by to give dollars excluding GST: it may
 # be in dollars or cents, with or without GST.
@@ -295,9 +339,9 @@ _PRICE_SCALES = (1, 0.01, 1 / GST, 0.01 / GST)
 
 
 def _unit_prices(
-    charges: list[dict[str, Any]], quantity: str
+    charges: list[dict[str, Any]], quantity: str, gst: float = GST
 ) -> dict[str, dict[str, float]]:
-    """Return prices including GST by contract id and description.
+    """Return prices by contract id and description, with GST added unless it is 1.
 
     The bill doesn't say plainly how its prices are expressed, so that is worked
     out from the charges, whose amounts are dollars excluding GST. If it can't
@@ -311,7 +355,8 @@ def _unit_prices(
         # Small amounts are rounded too coarsely to tell the options apart.
         if not price or not used or amount is None or abs(amount) < 0.5:
             continue
-        ratio = amount / used / price
+        # Solar credits can be negative.
+        ratio = abs(amount / used / price)
         match = next((s for s in _PRICE_SCALES if abs(ratio / s - 1) < 0.03), None)
         scales.setdefault(str(charge.get("CurrencyType")), set()).add(match)
 
@@ -325,7 +370,7 @@ def _unit_prices(
         if price is None or scale is None or not contract_id or not description:
             continue
         prices.setdefault(contract_id.lstrip("0"), {})[description] = round(
-            price * scale * GST, 5
+            abs(price) * scale * gst, 5
         )
     return prices
 

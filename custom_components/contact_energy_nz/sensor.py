@@ -12,7 +12,12 @@ from homeassistant.components.sensor import (
     SensorEntity,
     SensorEntityDescription,
 )
-from homeassistant.const import EntityCategory, UnitOfEnergy, UnitOfInformation
+from homeassistant.const import (
+    EntityCategory,
+    UnitOfEnergy,
+    UnitOfInformation,
+    UnitOfTime,
+)
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
@@ -23,8 +28,8 @@ from .const import NZ_TIME_ZONE
 from .coordinator import AccountCoordinator, ContactEnergyConfigEntry, UsageCoordinator
 from .entity import ContactEnergyEntity, account_device, contract_device
 from .models import (
-    ELECTRICITY,
     OTHER,
+    SERVICES,
     AccountData,
     Bill,
     Broadband,
@@ -69,7 +74,7 @@ class UsageSensorDescription(SensorEntityDescription):
     """A value worked out from usage."""
 
     value: Callable[[UsageData], Value]
-    electricity_only: bool = False
+    hourly_only: bool = False
 
 
 def _money(key: str, *path: str) -> AccountSensorDescription:
@@ -219,6 +224,34 @@ def _from_plan(attribute: str) -> Callable[[AccountData, str], Value]:
     )
 
 
+def _prepay_days(data: AccountData, account_id: str) -> Value:
+    detail = data.accounts.get(account_id, {})
+    if detail.get("isPrepay") is not True:
+        return None
+    return number(lookup(detail, "accountBalance", "remainingDays"))
+
+
+def _exported(data: AccountData, contract_id: str) -> Value:
+    contract = data.contracts.get(contract_id)
+    bill = data.bills.get(contract.account_id, Bill()) if contract else Bill()
+    return bill.exported.get(contract_id.lstrip("0"))
+
+
+def _bill_service(name: str) -> DetailSensorDescription:
+    """Describe what one kind of service came to on the latest bill."""
+    return DetailSensorDescription(
+        key=f"bill_service_{slugify(name)}",
+        label=name,
+        label_key="bill_service",
+        value=lambda data, account_id: data.bills.get(account_id, Bill()).services.get(
+            name
+        ),
+        device_class=SensorDeviceClass.MONETARY,
+        native_unit_of_measurement="NZD",
+        suggested_display_precision=2,
+    )
+
+
 def _payment(index: int) -> Callable[[AccountData, str], Value]:
     def value(data: AccountData, account_id: str) -> Value:
         payment = latest_payment(data.accounts.get(account_id, {}))
@@ -252,6 +285,12 @@ ACCOUNT_DETAILS = (
     _broadband("broadband_previous_period", "periods", 2),
     _broadband("broadband_day", "days"),
     _detail("broadband_latest_day", _broadband_day),
+    DetailSensorDescription(
+        key="prepay_days",
+        value=_prepay_days,
+        native_unit_of_measurement=UnitOfTime.DAYS,
+    ),
+    *(_bill_service(name) for name in SERVICES.values()),
     _detail("last_payment_date", _payment(0)),
     _detail("last_payment_amount", _payment(1), money=True),
     _detail("bill_charges", _from_bill("charges"), money=True),
@@ -260,6 +299,12 @@ ACCOUNT_DETAILS = (
     _detail("bill_period_end", _from_bill("period_end")),
 )
 PLAN_DETAILS = (
+    DetailSensorDescription(
+        key="solar_exported",
+        value=_exported,
+        device_class=SensorDeviceClass.ENERGY,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+    ),
     _detail("plan_start", _from_plan("start")),
     _detail("plan_end", _from_plan("end")),
     _detail("exit_fee", _from_plan("exit_fee"), money=True),
@@ -322,6 +367,16 @@ def _named_details(
             for charge in bill.rates.get(contract_id, {})
         ),
         *(
+            _charge(
+                contract,
+                charge,
+                "export_rates",
+                "export_rate",
+                f"NZD/{bill.units.get(charge, 'kWh')}",
+            )
+            for charge in bill.export_rates.get(contract_id, {})
+        ),
+        *(
             _charge(contract, charge, "daily_charges", "daily_charge", "NZD/d")
             for charge in bill.daily_charges.get(contract_id, {})
         ),
@@ -339,7 +394,7 @@ def _usage(
     key: str,
     period: Callable[[UsageData], Usage | None],
     attribute: str,
-    electricity_only: bool = False,
+    hourly_only: bool = False,
 ) -> UsageSensorDescription:
     is_money = attribute.endswith("cost")
 
@@ -350,7 +405,7 @@ def _usage(
     return UsageSensorDescription(
         key=key,
         value=value,
-        electricity_only=electricity_only,
+        hourly_only=hourly_only,
         # No state class: these describe past periods, and the hourly history
         # is stored separately at the right times.
         device_class=(
@@ -366,7 +421,7 @@ USAGE_SENSORS = (
         key="latest_day",
         device_class=SensorDeviceClass.DATE,
         value=lambda data: data.latest_day,
-        electricity_only=True,
+        hourly_only=True,
     ),
     _usage("day_energy", lambda d: d.day, "energy", True),
     _usage("day_cost", lambda d: d.day, "cost", True),
@@ -421,7 +476,7 @@ async def async_setup_entry(
             entities.extend(
                 UsageSensor(usage, contract, description)
                 for description in USAGE_SENSORS
-                if contract.kind == ELECTRICITY or not description.electricity_only
+                if contract.hourly or not description.hourly_only
             )
     async_add_entities(entities)
 

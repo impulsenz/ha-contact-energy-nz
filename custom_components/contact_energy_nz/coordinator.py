@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 import logging
 from typing import Any
 
@@ -38,7 +38,6 @@ from .history import (
     async_store_broadband,
 )
 from .models import (
-    ELECTRICITY,
     OTHER,
     AccountData,
     Broadband,
@@ -221,13 +220,14 @@ class UsageCoordinator(DataUpdateCoordinator[dict[str, UsageData]]):
                 try:
                     new.months = await self._async_months(contract) or old.months
                 except CannotConnect:
-                    # Gas has nothing else, but electricity still has its hours.
-                    if contract.kind != ELECTRICITY:
+                    # Smart meters still have their hours; others have nothing else.
+                    if not contract.hourly:
                         raise
                 self._publish(contract, new)
-                # Contact only has monthly figures for gas.
-                if contract.kind == ELECTRICITY:
+                if contract.hourly:
                     await self._async_hours(contract, new)
+                else:
+                    await self._async_save_months(contract, new.months)
             except InvalidAuth as err:
                 raise ConfigEntryAuthFailed(str(err)) from err
             except CannotConnect as err:
@@ -279,7 +279,7 @@ class UsageCoordinator(DataUpdateCoordinator[dict[str, UsageData]]):
             contract.account_id,
             contract.contract_id,
             "monthly",
-            today.replace(year=today.year - 1, day=1),
+            (today - timedelta(days=HISTORY_DAYS)).replace(day=1),
             today,
         )
         return parse_months(rows)
@@ -325,6 +325,26 @@ class UsageCoordinator(DataUpdateCoordinator[dict[str, UsageData]]):
                 raise error
             return
         await self._async_older(contract, today)
+
+    async def _async_save_months(
+        self, contract: Contract, months: dict[date, Usage]
+    ) -> None:
+        """Store each month's total at its start, where there is nothing finer.
+
+        Kept apart from hourly history, in case a smart meter is fitted later.
+        """
+        if months:
+            hours = {
+                datetime.combine(month, time(), NZ_TIME_ZONE).astimezone(UTC): usage
+                for month, usage in months.items()
+            }
+            await async_store(
+                self.hass,
+                f"{contract.contract_id}_monthly",
+                f"Contact Energy {contract.contract_id} monthly",
+                min(hours),
+                hours,
+            )
 
     async def _async_save(
         self, contract: Contract, hours: dict[datetime, Usage]

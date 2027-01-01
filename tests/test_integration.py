@@ -345,3 +345,67 @@ async def test_older_history_gives_up_if_it_never_gets_further(hass, contact):
     asked = [params for _, path, params in contact.calls if path.endswith("/111")]
     oldest = str(contact.failing_before)
     assert all(p["from"] >= oldest for p in asked if p["interval"] == "hourly")
+
+
+async def test_every_service_contact_offers(hass, contact):
+    detail = ACCOUNT["accountDetail"]
+    contact.account = {
+        **ACCOUNT,
+        "accountDetail": {
+            **detail,
+            "isPrepay": True,
+            "accountBalance": {"currentBalance": 20, "remainingDays": 6},
+            "contracts": [
+                {"id": "111", "contractType": 1, "meterType": "STANDARD METER"},
+                {"id": "222", "contractType": 2},
+                {"id": "333", "contractType": 3},
+                {"id": "555", "contractType": 99},
+            ],
+        },
+    }
+    sold = {
+        "Contract": "111",
+        "Description": "Solar buy-back",
+        "Price": "12.5",
+        "CurrencyType": "cents",
+        "Consumption": "80",
+        "AmountExclGST": "-10.00",
+        "ElectricityExport": True,
+    }
+    bill = {
+        **BILL,
+        "VariableCharges": [*BILL["VariableCharges"], sold],
+        "ClassificationHeaders": [
+            {"Classification": "002", "AmountInclGST": "45.10"},
+            {"Classification": "004", "AmountInclGST": "-10.00"},
+            {"Classification": "999", "AmountInclGST": "1"},
+        ],
+    }
+    with patch("tests.fake.BILL", bill):
+        entry = await setup(hass)
+    assert entry.state is ConfigEntryState.LOADED
+    # None of these have hourly figures, so none are asked for.
+    assert not [p for _, _, p in contact.calls if p and p.get("interval") == "hourly"]
+    for contract in ("111", "222", "333"):
+        assert float(state(hass, f"{contract}_month_energy")) == 50
+        assert state(hass, f"{contract}_day_energy") is None
+    assert state(hass, "555_month_energy") is None
+    assert float(state(hass, "500_prepay_days")) == 6
+    assert float(state(hass, "111_solar_exported")) == 80
+    assert float(state(hass, "111_export_rate_solar_buy_back")) == 0.125
+    assert float(state(hass, "111_rate_peak")) == pytest.approx(0.23)
+    assert float(state(hass, "500_bill_service_natural_gas")) == 45.1
+    assert float(state(hass, "500_bill_service_solar")) == -10
+
+    stat_id = f"{DOMAIN}:222_monthly_consumption"
+    found = await get_instance(hass).async_add_executor_job(
+        statistics_during_period,
+        hass,
+        dt_util.utcnow() - timedelta(days=600),
+        None,
+        {stat_id},
+        "hour",
+        None,
+        {"sum"},
+    )
+    assert found[stat_id][-1]["sum"] == 150

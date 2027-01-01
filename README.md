@@ -39,10 +39,24 @@ What appears depends on what Contact returns for your account.
 | Service | Plan name, dates and early termination fee, last meter reading, meter reading dates, ICP number (off by default) |
 | Account settings | Payment method, billing frequency, direct debit, SmoothPay, prepay |
 
+### By service
+
+| Service | Usage | Tried on a real account |
+| --- | --- | --- |
+| Electricity, smart meter | Hourly, daily and monthly | Yes |
+| Electricity, older meter | Monthly | Not yet |
+| Natural gas and piped LPG | Monthly | Not yet |
+| Broadband (fibre, wireless, ADSL, VDSL) | Daily and per billing period | Not yet |
+| Solar | Amount sold, rate and credit from the latest bill only | Not yet |
+| Prepay | As above, plus days remaining | Not yet |
+
+Each service's total on the latest bill is shown too. Contact Mobile isn't included, as Contact keeps it in a separate app. Services Contact adds later are ignored rather than guessed at.
+
 ## Limits
 
 - **It isn't live.** Contact publishes usage a day or more late. The integration checks every 6 hours. For live power you need a hardware monitor.
-- **Gas has monthly figures only**, as sensors rather than Energy dashboard history.
+- **Gas, LPG and older electricity meters have monthly figures only.** They get a statistic with "monthly" in its name, which puts each month's total on the 1st.
+- Solar rates exclude GST; other rates include it.
 - **Rates come from your latest bill**, so they lag a price change until the next bill. They're left out if the bill's figures don't add up clearly.
 - Your name, address and any medical or vulnerability flags on the account are never shown as sensors.
 - Off-peak and free figures are Contact's own `offpeakValue` and `unchargedValue` fields, whose exact meaning may vary by plan.

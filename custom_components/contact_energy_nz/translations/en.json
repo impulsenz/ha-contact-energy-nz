@@ -189,6 +189,18 @@
       },
       "broadband_latest_day": {
         "name": "Broadband latest day with data"
+      },
+      "prepay_days": {
+        "name": "Prepay days remaining"
+      },
+      "bill_service": {
+        "name": "Latest bill: {name}"
+      },
+      "solar_exported": {
+        "name": "Solar sold on latest bill"
+      },
+      "export_rate": {
+        "name": "Solar rate: {name}"
       }
     }
   }
