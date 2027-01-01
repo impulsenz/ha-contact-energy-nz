@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -33,7 +33,7 @@ jobs:
       - run: >-
           uv pip install --system habluetooth -c
           "$(python -c 'import homeassistant, os; print(os.path.dirname(homeassistant.__file__))')/package_constraints.txt"
-      - run: pytest -q --tb=short --durations=5 --splits 10 --group ${{ matrix.part }}
+      - run: pytest -q --tb=short --durations=5 --splits 9 --group ${{ matrix.part }}
   hassfest:
     runs-on: ubuntu-latest
     steps:
