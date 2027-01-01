@@ -107,13 +107,13 @@
         "name": "Latest day usage"
       },
       "day_cost": {
-        "name": "Latest day cost"
+        "name": "Latest day cost (excl. GST)"
       },
       "day_offpeak_energy": {
         "name": "Latest day off-peak usage"
       },
       "day_offpeak_cost": {
-        "name": "Latest day off-peak cost"
+        "name": "Latest day off-peak cost (excl. GST)"
       },
       "day_free_energy": {
         "name": "Latest day free usage"
@@ -122,13 +122,13 @@
         "name": "This month usage"
       },
       "month_cost": {
-        "name": "This month cost"
+        "name": "This month cost (excl. GST)"
       },
       "last_month_energy": {
         "name": "Last month usage"
       },
       "last_month_cost": {
-        "name": "Last month cost"
+        "name": "Last month cost (excl. GST)"
       },
       "refund_in_progress": {
         "name": "Refund in progress"

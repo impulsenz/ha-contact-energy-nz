@@ -7,6 +7,7 @@ from unittest.mock import patch
 from homeassistant.components.recorder.statistics import statistics_during_period
 from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.recorder import get_instance
 from homeassistant.util import dt as dt_util
 import pytest
@@ -63,7 +64,6 @@ async def stored(hass, suffix):
 
 
 def state(hass, key):
-    from homeassistant.helpers import entity_registry as er
 
     for entity in er.async_get(hass).entities.values():
         if entity.unique_id == key and (found := hass.states.get(entity.entity_id)):
@@ -331,6 +331,20 @@ async def test_broadband_bundled_with_electricity(hass, contact):
     assert state(hass, "111_monthly_price") is None
     assert state(hass, "111:broadband_plan") == "Example Fibre"
     assert float(state(hass, "111:broadband_monthly_price")) == 85
+    registry = er.async_get(hass)
+    devices = {
+        registry.async_get(
+            registry.async_get_entity_id("sensor", DOMAIN, unique_id)
+        ).device_id
+        for unique_id in (
+            "111:broadband_plan",
+            "500_broadband_period",
+            "500_broadband_previous_period",
+            "500_broadband_day",
+            "500_broadband_latest_day",
+        )
+    }
+    assert len(devices) == 1
     assert float(state(hass, "500_broadband_period")) == 50.5
 
 
@@ -409,3 +423,34 @@ async def test_every_service_contact_offers(hass, contact):
         {"sum"},
     )
     assert found[stat_id][-1]["sum"] == 150
+
+
+async def test_meter_registers_with_the_same_name(hass, contact):
+    register = {"registerType": "Load", "readingUnit": "kWH"}
+    contract = {
+        "id": "111",
+        "contractType": 1,
+        "devices": [
+            {
+                "id": "9",
+                "registers": [
+                    {**register, "id": "001", "previousMeterReading": "1000"},
+                    {**register, "id": "002", "previousMeterReading": "2000"},
+                ],
+            }
+        ],
+    }
+    contact.account = {
+        **ACCOUNT,
+        "accountDetail": {**ACCOUNT["accountDetail"], "contracts": [contract]},
+    }
+    await setup(hass)
+    registry = er.async_get(hass)
+    for number, reading in (("001", 1000), ("002", 2000)):
+        entity_id = registry.async_get_entity_id(
+            "sensor", DOMAIN, f"111_meter_reading_9_{number}"
+        )
+        found = hass.states.get(entity_id)
+        assert float(found.state) == reading
+        assert found.name.endswith(f"Last meter reading: Load {number}")
+        assert found.attributes["unit_of_measurement"] == "kWh"

@@ -57,6 +57,24 @@ def contract_device(coordinator: AccountCoordinator, contract: Contract) -> Devi
     )
 
 
+def broadband_device(coordinator: AccountCoordinator, account_id: str) -> DeviceInfo:
+    """Return the device for an account's broadband, or the account's if it has none.
+
+    Contact gives broadband usage for the account, not for each connection.
+    """
+    data = coordinator.data
+    for contract in data.contracts.values():
+        plan = data.plans.get(contract.contract_id)
+        if (
+            contract.kind == OTHER
+            and contract.account_id == account_id
+            and plan is not None
+            and plan.service == "broadband"
+        ):
+            return contract_device(coordinator, contract)
+    return account_device(account_id)
+
+
 class ContactEnergyEntity[CoordinatorT: AccountCoordinator | UsageCoordinator](
     CoordinatorEntity[CoordinatorT]
 ):

@@ -26,7 +26,12 @@ from homeassistant.util import slugify
 
 from .const import NZ_TIME_ZONE
 from .coordinator import AccountCoordinator, ContactEnergyConfigEntry, UsageCoordinator
-from .entity import ContactEnergyEntity, account_device, contract_device
+from .entity import (
+    ContactEnergyEntity,
+    account_device,
+    broadband_device,
+    contract_device,
+)
 from .models import (
     OTHER,
     SERVICES,
@@ -280,11 +285,13 @@ def _broadband_day(data: AccountData, account_id: str) -> Value:
     return found[0] if found else None
 
 
-ACCOUNT_DETAILS = (
+BROADBAND_DETAILS = (
     _broadband("broadband_period", "periods"),
     _broadband("broadband_previous_period", "periods", 2),
     _broadband("broadband_day", "days"),
     _detail("broadband_latest_day", _broadband_day),
+)
+ACCOUNT_DETAILS = (
     DetailSensorDescription(
         key="prepay_days",
         value=_prepay_days,
@@ -332,8 +339,16 @@ def _charge(
     )
 
 
-def _register(register_id: str, register: dict[str, Any]) -> DetailSensorDescription:
+def _register(
+    register_id: str, registers: dict[str, dict[str, Any]]
+) -> DetailSensorDescription:
     """Describe the last reading of one meter register."""
+    register = registers[register_id]
+    label = text(register.get("registerType")) or register_id
+    if [text(r.get("registerType")) for r in registers.values()].count(label) > 1:
+        # Contact can give every register the same name, so add its number.
+        label = f"{label} {identifier(register.get('id'))}"
+    unit = text(register.get("readingUnit"))
 
     def value(data: AccountData, contract_id: str) -> Value:
         contract = data.contracts.get(contract_id)
@@ -342,10 +357,12 @@ def _register(register_id: str, register: dict[str, Any]) -> DetailSensorDescrip
 
     return DetailSensorDescription(
         key=f"meter_reading_{register_id}",
-        label=text(register.get("registerType")) or register_id,
+        label=label,
         label_key="meter_reading",
         value=value,
-        native_unit_of_measurement=text(register.get("readingUnit")),
+        native_unit_of_measurement=(
+            UnitOfEnergy.KILO_WATT_HOUR if unit and unit.lower() == "kwh" else unit
+        ),
     )
 
 
@@ -355,6 +372,7 @@ def _named_details(
     """Describe the charges and meter registers that Contact lists now."""
     bill = data.bills.get(contract.account_id, Bill())
     contract_id = contract.contract_id.lstrip("0")
+    registers = _registers(contract.details)
     return [
         *(
             _charge(
@@ -380,7 +398,7 @@ def _named_details(
             _charge(contract, charge, "daily_charges", "daily_charge", "NZD/d")
             for charge in bill.daily_charges.get(contract_id, {})
         ),
-        *(_register(i, r) for i, r in _registers(contract.details).items()),
+        *(_register(i, registers) for i in registers),
     ]
 
 
@@ -453,6 +471,14 @@ async def async_setup_entry(
         DetailSensor(account, account_id, account_device(account_id), description)
         for account_id in account.data.accounts
         for description in ACCOUNT_DETAILS
+        if description.value(account.data, account_id) is not None
+    )
+    entities.extend(
+        DetailSensor(
+            account, account_id, broadband_device(account, account_id), description
+        )
+        for account_id in account.data.accounts
+        for description in BROADBAND_DETAILS
         if description.value(account.data, account_id) is not None
     )
     for contract in account.data.contracts.values():

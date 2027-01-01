@@ -30,9 +30,9 @@ from .models import Usage, running_totals
 # Usage field, statistic id suffix, name and whether it is money
 SERIES = (
     ("energy", "consumption", "consumption", False),
-    ("cost", "cost", "cost", True),
+    ("cost", "cost", "cost excl. GST", True),
     ("offpeak_energy", "offpeak_consumption", "off-peak consumption", False),
-    ("offpeak_cost", "offpeak_cost", "off-peak cost", True),
+    ("offpeak_cost", "offpeak_cost", "off-peak cost excl. GST", True),
     ("free_energy", "free_consumption", "free consumption", False),
 )
 

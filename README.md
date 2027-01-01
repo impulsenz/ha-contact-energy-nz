@@ -18,7 +18,7 @@ Recent usage appears within a minute or so. Hourly history is then imported for 
 
 ## Energy dashboard
 
-Go to **Settings → Dashboards → Energy → Add consumption**. Pick the statistic named **Contact Energy _number_ consumption**. To include costs, choose **Use an entity tracking the total costs** and pick the matching **cost** statistic.
+Go to **Settings → Dashboards → Energy → Add consumption**. Pick the statistic named **Contact Energy _number_ consumption**. To include costs, choose **Use an entity tracking the total costs** and pick the matching **cost excl. GST** statistic.
 
 ## Graphs of past usage
 
@@ -56,7 +56,7 @@ Each service's total on the latest bill is shown too. Contact Mobile isn't inclu
 
 - **It isn't live.** Contact publishes usage a day or more late. The integration checks every 6 hours. For live power you need a hardware monitor.
 - **Gas, LPG and older electricity meters have monthly figures only.** They get a statistic with "monthly" in its name, which puts each month's total on the 1st.
-- Solar rates exclude GST; other rates include it.
+- **Usage costs exclude GST**, as they do on Contact's own graphs. They include the daily charge and levies, but not discounts or credits. Rates and bill totals include GST, except solar rates.
 - **Rates come from your latest bill**, so they lag a price change until the next bill. They're left out if the bill's figures don't add up clearly.
 - Your name, address and any medical or vulnerability flags on the account are never shown as sensors.
 - Off-peak and free figures are Contact's own `offpeakValue` and `unchargedValue` fields, whose exact meaning may vary by plan.
